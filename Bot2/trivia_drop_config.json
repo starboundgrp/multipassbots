@@ -1,0 +1,8 @@
+{
+    "enabled": false,
+    "guild_id": 0,
+    "channel_id": 0,
+    "interval_minutes": 5,
+    "chance_percent": 5.0,
+    "next_allowed_at": 0.0
+}

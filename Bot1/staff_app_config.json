@@ -1,0 +1,69 @@
+{
+  "embed_title": "join our staff team ‧₊˚",
+  "embed_description": "applications are always open and looked over on a frequent basis. click on the \"overview\" button for available staff descriptions.\n\n- moderators are put on trial to determine your abilities to become apart of staff.\n\n- resource creators (scenepacks, audios, etc) make different assets for the starbound community to use. if you don't know how to make said assets, assistance will be provided. no experience neccesary.\n\nclick on the \"apply\" button to start the application through our bot\n\nclick on \"apply 2\" to apply using our google form\n\n(please ping @isabellaa.173 in the thread attached if you apply using the google form)",
+  "moderator_questions": [
+    {
+      "label": "discord username?",
+      "placeholder": "your_username",
+      "multiline": false,
+      "required": true
+    },
+    {
+      "label": "how active are you on discord?",
+      "placeholder": "e.g., daily, a few times a week",
+      "multiline": true,
+      "required": true
+    },
+    {
+      "label": "rule break/raid scenario: what do you do?",
+      "placeholder": "",
+      "multiline": true,
+      "required": true
+    },
+    {
+      "label": "what ideas do you have for the server?",
+      "placeholder": "",
+      "multiline": true,
+      "required": true
+    },
+    {
+      "label": "additional questions?",
+      "placeholder": "any other questions or comments?",
+      "multiline": true,
+      "required": false
+    }
+  ],
+  "resource_questions": [
+    {
+      "label": "discord username?",
+      "placeholder": "your_username",
+      "multiline": false,
+      "required": true
+    },
+    {
+      "label": "what editing apps do you use?",
+      "placeholder": "videostar, after effects, capcut, alight motion, blurrrr, funimate, other",
+      "multiline": true,
+      "required": true
+    },
+    {
+      "label": "what kind of resources would you provide?",
+      "placeholder": "",
+      "multiline": true,
+      "required": true
+    },
+    {
+      "label": "how often can you contribute?",
+      "placeholder": "e.g., weekly, bi-weekly",
+      "multiline": false,
+      "required": true
+    },
+    {
+      "label": "web design experience / additional questions?",
+      "placeholder": "do you have web design experience? any other comments?",
+      "multiline": true,
+      "required": false
+    }
+  ],
+  "submissions_channel_id": 1404518101315489792
+}

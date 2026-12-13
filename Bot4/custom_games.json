@@ -1,0 +1,186 @@
+{
+    "logo_trivia": {
+        "name": "logo trivia",
+        "description": "guess the editing app from the logo!",
+        "points": 4,
+        "link_to_stars": true,
+        "questions": [
+            {
+                "question": "what app is this?",
+                "media_url": "https://files.catbox.moe/5zpqv7.jpeg",
+                "correct": "alight motion",
+                "wrong": [
+                    "cute cut",
+                    "node video",
+                    "inshot"
+                ]
+            },
+            {
+                "question": "what app is this?",
+                "media_url": "https://files.catbox.moe/r6w1sm.jpeg",
+                "correct": "blurrr",
+                "wrong": [
+                    "videostar",
+                    "after effects",
+                    "funimate"
+                ]
+            },
+            {
+                "question": "which app is this?",
+                "media_url": "https://files.catbox.moe/qr9ufb.jpeg",
+                "correct": "final cut pro",
+                "wrong": [
+                    "node video",
+                    "cute cut",
+                    "topaz"
+                ]
+            }
+        ]
+    },
+    "edit_fixer": {
+        "name": "edit fixer",
+        "description": "guess which option is best for the following scenarios",
+        "points": 4,
+        "link_to_stars": true,
+        "questions": [
+            {
+                "question": "a scenepack has low quality but you still want to edit it with good quality. what do you do?",
+                "correct": "find a better quality pack",
+                "wrong": [
+                    "upscale with wink",
+                    "add (un)sharpen",
+                    "layering filters"
+                ]
+            },
+            {
+                "question": "the edit is almost perfect, but it looks stiff because you used pictures. what do you add?",
+                "correct": "panning",
+                "wrong": [
+                    "motion blur",
+                    "flicker",
+                    "overlays"
+                ]
+            },
+            {
+                "question": "an edit is finished, but the voiceover intro cant be heard because of the music's volume. what should you do?",
+                "correct": "lower the music in the intro, rise it after",
+                "wrong": [
+                    "keep the music low the whole time",
+                    "muffle voiceover",
+                    "scrap the edit"
+                ]
+            },
+            {
+                "question": "the intro clip is over 10 seconds long without effects or dialouge, making views go down. what should you do?",
+                "correct": "dont worry about views",
+                "wrong": [
+                    "add a bunch of flicker",
+                    "add memes",
+                    "take the video down"
+                ]
+            }
+        ]
+    },
+    "ae_basics": {
+        "name": "ae basics",
+        "description": "learn the ins and outs of after effects in the best way possible!",
+        "points": 5,
+        "link_to_stars": true,
+        "questions": [
+            {
+                "question": "which of the following panels DO NOT have columns?",
+                "media_url": "https://cdn.discordapp.com/attachments/1261026210301870271/1514315927372431400/Screenshot_2026-06-10_at_1.10.46_PM.png?ex=6a2aec1b&is=6a299a9b&hm=550d0c1205be4a44c9770094e36c1a095db28308e75a00bebd33e8",
+                "correct": "effects and presets",
+                "wrong": [
+                    "timeline",
+                    "project",
+                    "render queue"
+                ]
+            },
+            {
+                "question": "how do you undo something you have made?",
+                "correct": "edit > undo",
+                "wrong": [
+                    "ctrl c",
+                    "ctrl v",
+                    "backspace"
+                ]
+            },
+            {
+                "question": "what kind of graph is an \"easy in\" graph",
+                "correct": "slow to fast",
+                "wrong": [
+                    "fast to slow",
+                    "bounce graph",
+                    "mid graph"
+                ]
+            },
+            {
+                "question": "what is pre-composing a layer?",
+                "correct": "multiple layers grouped up",
+                "wrong": [
+                    "exporting 1 layer",
+                    "locks in keyframes",
+                    "adds effects to a layer"
+                ]
+            },
+            {
+                "question": "what are two of the most popular after effects plugins used by editors?",
+                "type": "short\\_response",
+                "correct": null,
+                "wrong": []
+            }
+        ]
+    },
+    "vs_basics": {
+        "name": "vs basics",
+        "description": "learn everything you need to know from videostar in one place!",
+        "points": 4,
+        "link_to_stars": true,
+        "questions": [
+            {
+                "question": "what does the 'set end' button do for trimming audio?",
+                "correct": "cuts to where you want it to end",
+                "wrong": [
+                    "plays it on loop",
+                    "increases pitch",
+                    "sets the end of the edit"
+                ]
+            },
+            {
+                "question": "true or false: you can add more than one color and layout effect on videostar?",
+                "type": "true or false",
+                "correct": "false",
+                "wrong": [
+                    "true"
+                ]
+            },
+            {
+                "question": "what effect is most often used for creating a natural transparent text effect?",
+                "correct": "blend bg",
+                "wrong": [
+                    "pro blur",
+                    "regular opacity",
+                    "weird bg"
+                ]
+            },
+            {
+                "question": "if you want a transition to flow from start to finish when importing a qr code, which option should you choose?",
+                "type": "multiple choice",
+                "correct": "fit",
+                "wrong": [
+                    "start",
+                    "end"
+                ]
+            },
+            {
+                "question": "true or false: merging clips in a project makes its own sub project?",
+                "type": "true\\_false",
+                "correct": "false",
+                "wrong": [
+                    "true"
+                ]
+            }
+        ]
+    }
+}

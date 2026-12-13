@@ -1,0 +1,2 @@
+console.log('Hello World! This is an example application.\nYou will need to upload your own bot to run, then set the "Bot Start File" in the "Settings" menu.')
+console.log('\nNeed assistance? Check out our guide below:\n==> https://help.pebblehost.com/en/discord-bot-hosting/how-to-setup-your-nodejs-javascript-based-discord-bot');

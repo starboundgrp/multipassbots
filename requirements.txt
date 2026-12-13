@@ -1,0 +1,11 @@
+discord.py>=2.7,<3
+python-dotenv
+aiohttp
+aiohttp_session
+cryptography
+gunicorn
+waitress
+psycopg2-binary
+google-api-python-client
+yt-dlp
+google-auth

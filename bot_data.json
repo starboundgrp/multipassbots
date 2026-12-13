@@ -1,0 +1,62 @@
+{
+  "channels": {
+    "1311060131190149260": {
+      "modal_log": 1451016207363866767
+    }
+  },
+  "embeds": {},
+  "modals": {
+    "1311060131190149260": {
+      "betaa": {
+        "name": "betaa",
+        "title": "starbound site beta application",
+        "fields": [
+          {
+            "label": "discord username",
+            "placeholder": "",
+            "required": true,
+            "long": false
+          },
+          {
+            "label": "other social media users",
+            "placeholder": "",
+            "required": true,
+            "long": false
+          },
+          {
+            "label": "what app do you use to edit?",
+            "placeholder": "",
+            "required": true,
+            "long": false
+          },
+          {
+            "label": "experience in web design or graphic design?",
+            "placeholder": "",
+            "required": true,
+            "long": true
+          },
+          {
+            "label": "ideas for the site?",
+            "placeholder": "",
+            "required": true,
+            "long": true
+          }
+        ],
+        "guild_id": 1311060131190149260,
+        "response": {
+          "type": "text",
+          "message": "\u2705 Submission received!"
+        },
+        "button": {
+          "label": "main formm",
+          "style": "primary",
+          "emoji": "\u2b50\ufe0f"
+        }
+      }
+    }
+  },
+  "stickies": {},
+  "custom_commands": {},
+  "ticket_panels": {},
+  "tickets": {}
+}

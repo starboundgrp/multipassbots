@@ -1,0 +1,15 @@
+# Combined requirements for Bot1, Bot2, Bot3, Bot4
+discord.py>=2.7,<3
+python-dotenv==1.0.1
+Flask==3.0.3
+gunicorn==22.0.0
+waitress==2.1.2
+aiohttp
+aiohttp_session
+cryptography
+psycopg2-binary
+google-api-python-client
+yt-dlp
+google-auth
+httplib2
+requests

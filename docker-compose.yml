@@ -1,0 +1,203 @@
+# Secure Docker Compose Configuration for Discord Bots
+# This configuration uses Docker secrets and secure practices
+
+version: '3.8'
+
+# Define secrets using external files (not in the image)
+secrets:
+  gizbot_discord_token:
+    file: ./secrets/gizbot_discord_token.txt
+  viluna_discord_token:
+    file: ./secrets/viluna_discord_token.txt
+  solstice_discord_token:
+    file: ./secrets/solstice_discord_token.txt
+  error_webhook_url:
+    file: ./secrets/error_webhook_url.txt
+
+# Define networks for isolation
+networks:
+  bot_network:
+    driver: bridge
+    internal: false  # Allow internet access for Discord API
+
+# Define volumes for persistent data
+volumes:
+  bot_logs:
+    driver: local
+
+services:
+  # GizBot - Secure configuration
+  gizbot:
+    build:
+      context: .
+      dockerfile: Dockerfile.secure
+      target: production
+    container_name: pebbies_gizbot
+    restart: unless-stopped
+    
+    secrets:
+      - gizbot_discord_token
+      - error_webhook_url
+    
+    user: "1000:1000"
+    read_only: true
+    
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    
+    cap_drop:
+      - ALL
+    
+    security_opt:
+      - no-new-privileges:true
+    
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONDONTWRITEBYTECODE=1
+      - BOT_NAME=gizbot
+      - LOG_LEVEL=INFO
+      - DISCORD_TOKEN_FILE=/run/secrets/gizbot_discord_token
+      - ERROR_WEBHOOK_URL_FILE=/run/secrets/error_webhook_url
+    
+    volumes:
+      - bot_logs:/app/logs:rw
+      - /tmp:/tmp:rw
+    
+    networks:
+      - bot_network
+    
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    
+    command: ["python", "-u", "gizbot/gizbot.py"]
+
+  # Viluna - Secure configuration
+  viluna:
+    build:
+      context: .
+      dockerfile: Dockerfile.secure
+      target: production
+    container_name: pebbies_viluna
+    restart: unless-stopped
+    
+    secrets:
+      - viluna_discord_token
+      - error_webhook_url
+    
+    user: "1000:1000"
+    read_only: true
+    
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    
+    cap_drop:
+      - ALL
+    
+    security_opt:
+      - no-new-privileges:true
+    
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONDONTWRITEBYTECODE=1
+      - BOT_NAME=viluna
+      - LOG_LEVEL=INFO
+      - DISCORD_TOKEN_FILE=/run/secrets/viluna_discord_token
+      - ERROR_WEBHOOK_URL_FILE=/run/secrets/error_webhook_url
+    
+    volumes:
+      - bot_logs:/app/logs:rw
+      - /tmp:/tmp:rw
+    
+    networks:
+      - bot_network
+    
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    
+    command: ["python", "-u", "viluna/main.py"]
+
+  # Solstice - Secure configuration
+  solstice:
+    build:
+      context: .
+      dockerfile: Dockerfile.secure
+      target: production
+    container_name: pebbies_solstice
+    restart: unless-stopped
+    
+    secrets:
+      - solstice_discord_token
+      - error_webhook_url
+    
+    user: "1000:1000"
+    read_only: true
+    
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    
+    security_opt:
+      - no-new-privileges:true
+    
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONDONTWRITEBYTECODE=1
+      - BOT_NAME=solstice
+      - LOG_LEVEL=INFO
+      - BOT_OWNER_ID=849354637861191742
+      - OR_API_KEY=${OR_API_KEY:-}
+      - MODEL=anthropic/claude-3-haiku
+      - DISCORD_TOKEN_FILE=/run/secrets/solstice_discord_token
+      - ERROR_WEBHOOK_URL_FILE=/run/secrets/error_webhook_url
+    
+    volumes:
+      - bot_logs:/app/logs:rw
+      - /tmp:/tmp:rw
+    
+    networks:
+      - bot_network
+    
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    
+    expose:
+      - "8192"
+    # Uncomment if dashboard access needed
+    # ports:
+    #   - "8193:8192"
+    
+    command: ["python", "-u", "solstice/main.py"]

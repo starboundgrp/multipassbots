@@ -1,0 +1,170 @@
+[
+    {
+        "difficulty": "Easy",
+        "question": "which social media platform is known for being the easiest to go viral on?",
+        "options": {
+            "a": "TikTok",
+            "b": "instagram",
+            "c": "discord"
+        },
+        "answer": "a"
+    },
+    {
+        "difficulty": "Easy",
+        "question": "what does \"cc\" usually mean in editor captions?",
+        "options": {
+            "a": "clip credits",
+            "b": "creator credits",
+            "c": "coloring credits"
+        },
+        "answer": "c"
+    },
+    {
+        "difficulty": "Easy",
+        "question": "which of these editors are known for their undercover videos?",
+        "options": {
+            "a": "loft",
+            "b": "vaszer",
+            "c": "lauren"
+        },
+        "answer": "c"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "what after effects plugin has effects starting with \"(letter)_\"?",
+        "options": {
+            "a": "bcc",
+            "b": "sapphire",
+            "c": "magic bullet looks"
+        },
+        "answer": "b"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "what does \"keyframing\" do?",
+        "options": {
+            "a": "adds emojis to the video",
+            "b": "sets specific points for motion or effects to change over time",
+            "c": "speeds up the entire video"
+        },
+        "answer": "b"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "which of these is no longer a popular editing app?",
+        "options": {
+            "a": "cute cut",
+            "b": "alight motion",
+            "c": "funimate"
+        },
+        "answer": "a"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "what does \"aspect ratio\" mean?",
+        "options": {
+            "a": "the width to height ratio of a video (like 9:16 or 16:9)",
+            "b": "the number of filters used",
+            "c": "the amount of storage the video takes"
+        },
+        "answer": "a"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "what does \"chroma key\" mean?",
+        "options": {
+            "a": "adding text to the video",
+            "b": "removing a green/blue screen background",
+            "c": "adding slow motion"
+        },
+        "answer": "b"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "what is a \"timelapse\"?",
+        "options": {
+            "a": "a video that shows time moving faster than real life",
+            "b": "a video that pauses every second",
+            "c": "a video that shows real-time only"
+        },
+        "answer": "a"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "what does \"masking\" mean in editing?",
+        "options": {
+            "a": "hiding or revealing parts of a clip using a mask",
+            "b": "adding sound effects",
+            "c": "changing the video speed"
+        },
+        "answer": "a"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "which of these editing apps have a watermark that can be put in all four corners?",
+        "options": {
+            "a": "capcut",
+            "b": "alight motion",
+            "c": "both"
+        },
+        "answer": "c"
+    },
+    {
+        "difficulty": "Hard",
+        "question": "what kind of graph starts and ends fast?",
+        "options": {
+            "a": "mid graph",
+            "b": "reverse mid graph",
+            "c": "out graph"
+        },
+        "answer": "b"
+    },
+    {
+        "difficulty": "Hard",
+        "question": "which editing style is most known for 'gatekeeping tutorials' on social media?",
+        "options": {
+            "a": "jugg",
+            "b": "woodl",
+            "c": "softie"
+        },
+        "answer": "a"
+    },
+    {
+        "difficulty": "Hard",
+        "question": "what does \"sc\" mostly stand for in captions?",
+        "options": {
+            "a": "sound credits",
+            "b": "style credits",
+            "c": "scene credits"
+        },
+        "answer": "c"
+    },
+    {
+        "difficulty": "Easy",
+        "question": "true or false: alight motion has a twitter effect",
+        "options": {
+            "a": "true",
+            "b": "false"
+        },
+        "answer": "b"
+    },
+    {
+        "difficulty": "Easy",
+        "question": "true or false: capcut and tiktok are from the same company",
+        "options": {
+            "a": "true",
+            "b": "false"
+        },
+        "answer": "a"
+    },
+    {
+        "difficulty": "Medium",
+        "question": "which of the following is false about after effects?",
+        "options": {
+            "a": "after effects is only for windows computers",
+            "b": "after effects introduced native h.264 export in ae 2020",
+            "c": "after effects is part of a collection of apps"
+        },
+        "answer": "a"
+    }
+]

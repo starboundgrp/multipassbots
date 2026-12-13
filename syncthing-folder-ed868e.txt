@@ -1,0 +1,5 @@
+# This directory is a Syncthing folder marker.
+# Do not delete.
+
+folderID: ka9t3-taakp
+created: 2026-05-18T19:28:48-04:00

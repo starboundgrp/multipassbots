@@ -1,0 +1,8 @@
+discord.py[without_voice]>=2.7,<3
+python-dotenv==1.0.1
+Flask==3.0.3
+gunicorn==22.0.0
+waitress==2.1.2
+
+# Block PyNaCl to prevent 'audioop' import error, as voice is not used.
+PyNaCl==0.0.0

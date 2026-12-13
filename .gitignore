@@ -1,0 +1,23 @@
+# Environment & secret files
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+**/config.json
+!**/config.example.json
+rotation_report_*.json
+
+# Runtime data, archives & logs
+logs/
+**/logs/
+*.log
+*.db
+*.zip
+*.sync-conflict-*
+tmp/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
