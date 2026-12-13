@@ -1,6 +1,14 @@
 {
   "embed_title": "join our staff team ‧₊˚",
-  "embed_description": "applications are always open and looked over on a frequent basis. click on the \"overview\" button for available staff descriptions.\n\n- moderators are put on trial to determine your abilities to become apart of staff.\n\n- resource creators (scenepacks, audios, etc) make different assets for the starbound community to use. if you don't know how to make said assets, assistance will be provided. no experience neccesary.\n\nclick on the \"apply\" button to start the application through our bot\n\nclick on \"apply 2\" to apply using our google form\n\n(please ping @isabellaa.173 in the thread attached if you apply using the google form)",
+  "embed_description": "applications are always open and looked over on a frequent basis. click on the \"overview\" button for available staff descriptions.\n\n- moderators are put on trial to determine your abilities to become apart of staff.\n\n- resource creators (scenepacks, audios, etc) make different assets for the starbound community to use. if you don't know how to make said assets, assistance will be provided. no experience neccesary.\n\n- you are always welcome to help out even if its not through one of these positions. in that case, just pick \"other\" when applying with the bot\n\nclick on the \"apply\" button to start the application through our bot\n\nclick on \"apply 2\" to apply using our google form\n\n(please ping @isabellaa.173 in the thread attached if you apply using the google form)",
+  "accent_color": "#2b2d31",
+  "image_url": null,
+  "footer": null,
+  "overview_text": "**RESOURCE STAFF**\n╰┈ **scenepack creator**\nmaking scenepacks for the server/scenepack account.\n\n╰┈ **resource/design contributer** \nbeing a verified creator for the starbound website (presets, colorings, banners, images, more)\n\n╰┈ **beta tester** \nresponsible for creating, testing, and sharing early access ideas for any part of starbound.\n\n**SERVER STAFF**\n╰┈ **moderator** \ndirecting members to where to go & what they need, and working closely with the owner (isa) on server improvements and conflict.\n\n╰┈ **actives monitor** \nkeeping the server active by pinging roles & asking questions/delivering info by a decent amount.",
+  "google_form_url": "https://forms.gle/14cD7CvUroFnWSKm9",
+  "submissions_channel_id": 1404518101315489792,
+  "panel_channel_id": 1579664849577967776,
+  "panel_message_id": 1579665064393310350,
   "moderator_questions": [
     {
       "label": "discord username?",
@@ -65,5 +73,210 @@
       "required": false
     }
   ],
-  "submissions_channel_id": 1404518101315489792
+  "positions": [
+    {
+      "id": "moderator",
+      "name": "moderator",
+      "description": "trial staff & server moderation",
+      "emoji": null,
+      "color": "#5865f2",
+      "questions": [
+        {
+          "label": "discord username?",
+          "placeholder": "your_username",
+          "multiline": false,
+          "required": true
+        },
+        {
+          "label": "how active are you on discord?",
+          "placeholder": "e.g., daily, a few times a week",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "rule break/raid scenario: what do you do?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "what ideas do you have for the server?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "additional questions?",
+          "placeholder": "any other questions or comments?",
+          "multiline": true,
+          "required": false
+        }
+      ]
+    },
+    {
+      "id": "resource_creator",
+      "name": "resource creator/other",
+      "description": "scenepacks, presets, assets & other",
+      "emoji": null,
+      "color": "#a855f7",
+      "questions": [
+        {
+          "label": "discord username?",
+          "placeholder": "your_username",
+          "multiline": false,
+          "required": true
+        },
+        {
+          "label": "what editing apps do you use?",
+          "placeholder": "videostar, after effects, capcut, alight motion, blurrrr, funimate, other",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "what kind of resources would you provide?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "how often can you contribute?",
+          "placeholder": "e.g., weekly, bi-weekly",
+          "multiline": false,
+          "required": true
+        },
+        {
+          "label": "web design experience / additional questions?",
+          "placeholder": "do you have web design experience? any other comments?",
+          "multiline": true,
+          "required": false
+        }
+      ]
+    },
+    {
+      "id": "community_manager",
+      "name": "- community manager",
+      "description": "provides suggestions and general server/site ideas, helping out behind the scenes",
+      "emoji": null,
+      "color": "#5865f2",
+      "questions": [
+        {
+          "label": "why would you want to be community manager?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "list at least 2 things you would improve",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "if we accept you, what would you provide?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "any other questions?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "event_team",
+      "name": "event team",
+      "description": "helps with hosting and judging for server events, working closely with community managers",
+      "emoji": null,
+      "color": "#5865f2",
+      "questions": [
+        {
+          "label": "why would you want to be apart of the even...",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "list atleast 2 events you would like to su...",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "if we accept you, what would you provide?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "any other questions?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "partnership_director",
+      "name": "partnership director",
+      "description": "handling/finding paid partnerships for the server and reports back to the owner directly",
+      "emoji": null,
+      "color": "#5865f2",
+      "questions": [
+        {
+          "label": "why would you want to be a partnership dir...",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "do you have past experiences in handling p...",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "would you be comfortable with handling pai...",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "if we accept you, what would you provide?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "any other questions?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "beta_tester",
+      "name": "beta tester",
+      "description": "be the first to access new starchives features",
+      "emoji": null,
+      "color": "#5865f2",
+      "questions": [
+        {
+          "label": "discord and tiktok user?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        },
+        {
+          "label": "why do you want to be a beta tester?",
+          "placeholder": "",
+          "multiline": true,
+          "required": true
+        }
+      ]
+    }
+  ]
 }

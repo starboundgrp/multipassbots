@@ -24,14 +24,30 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from itertools import cycle
+from collections import deque
 from typing import Optional
 import json
 import asyncio
 import database
+from ticket_utils import (
+    build_staff_panel_text,
+    build_ticket_panel_text,
+    build_ticket_transcript_parts,
+    build_transcript_filename,
+    extract_component_custom_ids,
+    format_hex_color,
+    normalize_image_url,
+    normalize_staff_positions,
+    parse_hex_color,
+    parse_questions_lines,
+    slugify_position_id,
+    ticket_type_slug,
+    truncate_discord_text,
+)
 from bot_access import is_trusted_guild
 from shared_star_points import add_points, add_points_for_users, get_points, load_points, sync_points
 from app_help import maybe_prompt_app_help
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 import logging
 import re
@@ -122,6 +138,25 @@ def is_bot_owner(user) -> bool:
     return user.id == security_config.bot_owner_id
 
 
+async def deny_non_owner(interaction: discord.Interaction, message: str) -> bool:
+    """Reject a non-owner interaction and report whether it was rejected.
+
+    Modal submissions never run a View's ``interaction_check``, so every
+    owner-only modal must re-verify the caller in ``on_submit``. Call this
+    first and return when it returns True.
+    """
+    if is_bot_owner(interaction.user):
+        return False
+
+    audit_logger.log_permission_denied(
+        interaction.user.id,
+        str(interaction.user),
+        type(interaction).__name__,
+    )
+    await interaction.response.send_message(message, ephemeral=True)
+    return True
+
+
 def has_bot_admin_access(user) -> bool:
     """Allow the configured owner, server administrators, and Bot1 admins."""
     if is_bot_owner(user):
@@ -137,16 +172,61 @@ def has_bot_admin_access(user) -> bool:
 def bot_admin_app_check(interaction: discord.Interaction) -> bool:
     return has_bot_admin_access(interaction.user)
 
+
+def bot_owner_app_check(interaction: discord.Interaction) -> bool:
+    """Restrict a slash command to the configured owner only.
+
+    Distinct from ``bot_admin_app_check``: server administrators and the ADMIN
+    role do not pass this. Denials are audited by the tree error handler.
+    """
+    if is_bot_owner(interaction.user):
+        return True
+
+    audit_logger.log_permission_denied(
+        interaction.user.id,
+        str(interaction.user),
+        interaction.command.name if interaction.command else "unknown",
+    )
+    return False
+
 def _truncate_discord_text(value, max_length, fallback="unknown"):
     """Keep dynamic ticket text within Discord component limits."""
-    text = str(value or "").strip() or fallback
-    return text if len(text) <= max_length else text[:max_length - 3].rstrip() + "..."
+    return truncate_discord_text(value, max_length, fallback)
 
 def _ticket_type_slug(name):
     """Create a safe text-channel prefix from a ticket type name."""
-    slug = re.sub(r"[^a-z0-9-]+", "-", str(name or "ticket").lower())
-    slug = re.sub(r"-+", "-", slug).strip("-")
-    return slug or "ticket"
+    return ticket_type_slug(name)
+
+COMPONENTS_V2_AVAILABLE = all(
+    hasattr(discord.ui, component_name)
+    for component_name in ("ActionRow", "LayoutView", "Container", "TextDisplay", "Separator")
+)
+MEDIA_GALLERY_AVAILABLE = COMPONENTS_V2_AVAILABLE and hasattr(discord.ui, "MediaGallery") and hasattr(discord, "MediaGalleryItem")
+
+if COMPONENTS_V2_AVAILABLE:
+    _ActionRowBase = discord.ui.ActionRow
+    _LayoutViewBase = discord.ui.LayoutView
+    _ContainerBase = discord.ui.Container
+    _TextDisplayBase = discord.ui.TextDisplay
+    _SeparatorBase = discord.ui.Separator
+    _MediaGalleryBase = discord.ui.MediaGallery if MEDIA_GALLERY_AVAILABLE else None
+else:
+    class _UnavailableComponentsV2:
+        def __init__(self, *children, **kwargs):
+            self.children = list(children)
+
+        @staticmethod
+        def button(**kwargs):
+            def decorator(callback):
+                return callback
+            return decorator
+
+    _ActionRowBase = _UnavailableComponentsV2
+    _LayoutViewBase = _UnavailableComponentsV2
+    _ContainerBase = _UnavailableComponentsV2
+    _TextDisplayBase = _UnavailableComponentsV2
+    _SeparatorBase = _UnavailableComponentsV2
+    _MediaGalleryBase = None
 
 def _discord_relative_timestamp(value):
     """Format database datetime values for Discord, even when SQLite returns strings."""
@@ -276,12 +356,19 @@ class PartnerForm(discord.ui.Modal, title='partner modal'):
 
 class TicketTypeSelect(discord.ui.Select):
     """Dropdown for selecting ticket types."""
-    def __init__(self):
-        try:
-            ticket_types = database.get_all_ticket_types()
-        except Exception as e:
-            print(f"Error loading ticket types for panel: {e}")
-            ticket_types = []
+    def __init__(self, ticket_types=None, placeholder=None):
+        if ticket_types is None:
+            try:
+                ticket_types = database.get_all_ticket_types()
+            except Exception as e:
+                print(f"Error loading ticket types for panel: {e}")
+                ticket_types = []
+
+        if placeholder is None:
+            try:
+                placeholder = database.get_ticket_panel_config().get("dropdown_placeholder")
+            except Exception:
+                placeholder = "select a ticket type"
 
         options = []
         for ticket_type in ticket_types[:25]:
@@ -300,7 +387,7 @@ class TicketTypeSelect(discord.ui.Select):
 
         super().__init__(
             custom_id="bot1_ticket_type_select",
-            placeholder="select a ticket type",
+            placeholder=_truncate_discord_text(placeholder, 150, "select a ticket type"),
             min_values=1,
             max_values=1,
             options=options if options else [discord.SelectOption(label="No ticket types configured", value="none")]
@@ -332,11 +419,117 @@ class TicketTypeSelect(discord.ui.Select):
             if not interaction.response.is_done():
                 await interaction.response.send_message("An error occurred while opening the ticket form. Please contact staff.", ephemeral=True)
 
+
 class TicketTypeDropdown(discord.ui.View):
-    """View containing the ticket type dropdown."""
+    """Fallback view containing the ticket type dropdown when Components V2 is unavailable."""
     def __init__(self):
         super().__init__(timeout=None)
         self.add_item(TicketTypeSelect())
+
+
+class TicketPanelView(_LayoutViewBase):
+    """Main ticket panel rendered inside a Components V2 Container with all options."""
+
+    def __init__(self, config=None, ticket_types=None):
+        super().__init__(timeout=None)
+        if not COMPONENTS_V2_AVAILABLE:
+            return
+        if config is None:
+            config = database.get_ticket_panel_config()
+        if ticket_types is None:
+            try:
+                ticket_types = database.get_all_ticket_types()
+            except Exception as e:
+                print(f"Error loading ticket types for container: {e}")
+                ticket_types = []
+
+        accent = parse_hex_color(config.get("accent_color"))
+        if accent is None:
+            accent = 0x2b2d31
+
+        children = [
+            _TextDisplayBase(build_ticket_panel_text(config, ticket_types)),
+        ]
+
+        image_url = config.get("image_url")
+        if image_url and _MediaGalleryBase is not None:
+            try:
+                children.append(_MediaGalleryBase(discord.MediaGalleryItem(image_url)))
+            except Exception as e:
+                print(f"Skipping invalid ticket panel image URL: {e}")
+
+        children.append(_SeparatorBase())
+        children.append(
+            _ActionRowBase(
+                TicketTypeSelect(
+                    ticket_types=ticket_types,
+                    placeholder=config.get("dropdown_placeholder"),
+                )
+            )
+        )
+        self.add_item(_ContainerBase(*children, accent_color=accent))
+
+
+def _build_legacy_ticket_panel_embed(config, ticket_types):
+    """Fallback embed builder if Components V2 is unavailable."""
+    accent = parse_hex_color(config.get("accent_color"))
+    embed = discord.Embed(
+        title=config.get("title") or "starbound support tickets",
+        description=config.get("description") or "",
+        color=accent if accent is not None else discord.Color.dark_gray(),
+    )
+    if config.get("show_categories", True) and ticket_types:
+        lines = []
+        for tt in ticket_types[:25]:
+            prefix = f"{tt['emoji']} " if tt['emoji'] else "• "
+            desc = f" — {tt['description']}" if tt['description'] else ""
+            lines.append(f"{prefix}**{tt['name']}**{desc}")
+        if lines:
+            embed.add_field(name="available ticket options", value="\n".join(lines)[:1024], inline=False)
+    if config.get("image_url"):
+        embed.set_image(url=config["image_url"])
+    if config.get("footer"):
+        embed.set_footer(text=config["footer"])
+    return embed
+
+
+async def refresh_live_ticket_panel():
+    """Update the live posted ticket panel container in place if one exists."""
+    config = database.get_ticket_panel_config()
+    channel_id = config.get("channel_id")
+    message_id = config.get("message_id")
+    if not channel_id or not message_id:
+        return False, "no live ticket panel message is recorded yet. run `/setup-tickets` to post one."
+
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            channel = None
+    if channel is None or not isinstance(channel, discord.abc.Messageable):
+        return False, "the recorded ticket panel channel is unavailable. run `/setup-tickets` to post a new panel."
+
+    try:
+        message = await channel.fetch_message(message_id)
+    except discord.NotFound:
+        return False, "the recorded ticket panel message was deleted. run `/setup-tickets` to post a new one."
+    except (discord.Forbidden, discord.HTTPException) as error:
+        return False, f"couldn't fetch the ticket panel message ({error})."
+
+    try:
+        if COMPONENTS_V2_AVAILABLE:
+            view = TicketPanelView(config=config)
+            await message.edit(view=view)
+            bot.add_view(view)
+        else:
+            ticket_types = database.get_all_ticket_types()
+            view = TicketTypeDropdown()
+            await message.edit(embed=_build_legacy_ticket_panel_embed(config, ticket_types), view=view)
+            bot.add_view(view)
+        return True, f"updated live ticket panel in <#{channel_id}>."
+    except (discord.Forbidden, discord.HTTPException) as error:
+        return False, f"couldn't edit the existing panel message ({error}). run `/setup-tickets` to repost it."
 
 class TicketCreationModal(discord.ui.Modal):
     """Modal for creating a new ticket."""
@@ -472,12 +665,21 @@ class TicketCreationModal(discord.ui.Modal):
                 await interaction.followup.send("I couldn't save your ticket. Please try again or contact staff.", ephemeral=True)
                 return
 
+            safe_title = sanitize_text(self.title_input.value)
             safe_description = sanitize_text(self.description.value)
-            description_text = f"𓇼 a ticket has been made!\ncreated by: {interaction.user.mention}\ndescription: {safe_description}\n\nplease wait patiently, someone will be able to help you out! ೀ ‧₊˚"
+            description_text = (
+                f"𓇼 a ticket has been made!\n"
+                f"created by: {interaction.user.mention}\n"
+                f"category: **{ticket_type['name']}**\n"
+                f"title: **{safe_title}**\n"
+                f"description: {safe_description}\n\n"
+                "please wait patiently, someone will be able to help you out! ೀ ‧₊˚"
+            )
             embed = discord.Embed(
                 description=description_text,
                 color=discord.Color.dark_gray()
             )
+            embed.set_footer(text=f"ticket id: {ticket_id}")
 
             ping_message = ""
             if ticket_type['ping_role_id']:
@@ -503,50 +705,193 @@ class TicketCreationModal(discord.ui.Modal):
             traceback.print_exc()
             await interaction.followup.send("An error occurred while creating your ticket.", ephemeral=True)
 
-async def _build_ticket_transcript_parts(channel, ticket):
+async def _build_ticket_transcript_parts(channel, ticket, exported_by=None):
     """Build upload-sized plain-text transcript parts for a ticket channel."""
-    max_part_bytes = 7 * 1024 * 1024
-    header = (
-        "ticket transcript\n"
-        f"ticket id: {ticket['ticket_id']}\n"
-        f"channel: #{channel.name} ({channel.id})\n"
-        f"ticket owner id: {ticket['user_id']}\n"
-        f"created at: {ticket['created_at']}\n"
-        "=" * 72 + "\n\n"
+    ticket_type_name = None
+    if ticket and ticket['ticket_type_id']:
+        ticket_type = database.get_ticket_type(ticket['ticket_type_id'])
+        if ticket_type:
+            ticket_type_name = ticket_type['name']
+    return await build_ticket_transcript_parts(
+        channel,
+        ticket,
+        ticket_type_name=ticket_type_name,
+        exported_by=exported_by,
     )
-    parts = []
-    current_blocks = [header]
-    current_size = len(header.encode("utf-8"))
 
-    async for message in channel.history(limit=None, oldest_first=True):
-        timestamp = message.created_at.strftime("%Y-%m-%d %H:%M:%S utc")
-        block_lines = [f"[{timestamp}] {message.author} ({message.author.id})"]
-        if message.content:
-            block_lines.append(message.content)
-        for attachment in message.attachments:
-            block_lines.append(f"attachment: {attachment.filename} — {attachment.url}")
-        for embed in message.embeds:
-            if embed.title:
-                block_lines.append(f"embed title: {embed.title}")
-            if embed.description:
-                block_lines.append(f"embed description: {embed.description}")
-            for field in embed.fields:
-                block_lines.append(f"embed field — {field.name}: {field.value}")
-        block_lines.append("")
-        block = "\n".join(block_lines) + "\n"
-        block_size = len(block.encode("utf-8"))
 
-        if current_blocks and current_size + block_size > max_part_bytes:
-            parts.append("".join(current_blocks).encode("utf-8"))
-            current_blocks = []
-            current_size = 0
+async def _resolve_ticket_transcript_channel(guild):
+    """Locate the configured ticket transcript log channel."""
+    transcript_channel = guild.get_channel(TICKET_TRANSCRIPT_CHANNEL_ID) if guild else None
+    if transcript_channel is None:
+        try:
+            transcript_channel = await bot.fetch_channel(TICKET_TRANSCRIPT_CHANNEL_ID)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            transcript_channel = None
+    if transcript_channel is None or not isinstance(transcript_channel, discord.abc.Messageable):
+        return None
+    return transcript_channel
 
-        current_blocks.append(block)
-        current_size += block_size
 
-    if current_blocks:
-        parts.append("".join(current_blocks).encode("utf-8"))
-    return parts
+async def _upload_transcript_to_channel(transcript_channel, ticket, transcript_parts, actor, action_label="exported"):
+    """Send plain-text transcript parts to the transcript log channel."""
+    ticket_id_lower = str(ticket['ticket_id']).lower()
+    log_message = (
+        "ticket transcript\n"
+        f"ticket id: `{ticket_id_lower}`\n"
+        f"ticket owner: <@{ticket['user_id']}>\n"
+        f"{action_label} by: {actor.mention}"
+    )
+    total_parts = len(transcript_parts)
+    for index, transcript_part in enumerate(transcript_parts, start=1):
+        filename = build_transcript_filename(ticket['ticket_id'], index, total_parts)
+        await transcript_channel.send(
+            content=log_message if index == 1 else f"continued transcript for `{ticket_id_lower}`",
+            file=discord.File(io.BytesIO(transcript_part), filename=filename),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+def _resolve_ticket_record(channel_id, ticket_id=None):
+    """Look up a ticket by explicit ticket_id or fallback to channel_id."""
+    if ticket_id:
+        ticket = database.get_ticket(ticket_id)
+        if ticket:
+            return ticket
+    return database.get_ticket_by_channel(channel_id)
+
+
+async def _find_ticket_control_message(channel):
+    """Locate the bot's TicketManagementView message in a ticket channel."""
+    if bot.user is None:
+        return None
+    async for message in channel.history(
+        limit=50,
+        after=discord.Object(id=channel.id),
+        oldest_first=True,
+    ):
+        if message.author.id != bot.user.id:
+            continue
+        component_ids = extract_component_custom_ids(message.components)
+        if "bot1_close_ticket" in component_ids:
+            return message
+    return None
+
+
+async def _sync_ticket_control_message(channel, ticket_id, source_message=None):
+    """Refresh the ticket management buttons inside the ticket channel."""
+    view = TicketManagementView(ticket_id)
+    if source_message is not None:
+        try:
+            await source_message.edit(view=view)
+            return
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+    control_message = await _find_ticket_control_message(channel)
+    if control_message is not None:
+        try:
+            await control_message.edit(view=view)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+
+async def _pause_ticket(channel, ticket, actor, reason=None, source_message=None):
+    """Pause (put on hold) a ticket and lock the ticket owner out of sending."""
+    ticket_owner = channel.guild.get_member(ticket['user_id'])
+    if ticket_owner:
+        await channel.set_permissions(ticket_owner, read_messages=True, send_messages=False)
+
+    base_name = channel.name.removeprefix("closed-").removeprefix("on-hold-")
+    target_name = _truncate_discord_text(f"on-hold-{base_name}", 100, "on-hold-ticket")
+    if channel.name != target_name:
+        await channel.edit(name=target_name, reason=f"Ticket paused by {actor}")
+
+    database.update_ticket_status(ticket['ticket_id'], 'hold', actor.id)
+    await _sync_ticket_control_message(channel, ticket['ticket_id'], source_message=source_message)
+
+    description = f"this ticket was paused by {actor.mention}."
+    if reason:
+        description += f"\n\n**reason:** {sanitize_text(reason)}"
+    await channel.send(
+        embed=discord.Embed(
+            title="ticket paused",
+            description=description,
+            color=discord.Color.dark_gray(),
+            timestamp=datetime.now(timezone.utc),
+        )
+    )
+
+
+async def _close_ticket(channel, ticket, actor, reason=None, delete_channel=False, source_message=None):
+    """Close a ticket (locking it) or export its transcript and delete the channel."""
+    if delete_channel:
+        transcript_channel = await _resolve_ticket_transcript_channel(channel.guild)
+        if transcript_channel is None:
+            raise RuntimeError("the transcript channel is unavailable, so the ticket was not deleted.")
+        transcript_parts = await _build_ticket_transcript_parts(
+            channel,
+            ticket,
+            exported_by=f"{actor} ({actor.id})",
+        )
+        await _upload_transcript_to_channel(
+            transcript_channel,
+            ticket,
+            transcript_parts,
+            actor,
+            action_label="deleted",
+        )
+        await channel.delete(reason=f"ticket deleted by bot owner {actor} ({actor.id})")
+        database.delete_ticket(ticket['ticket_id'])
+        return "deleted"
+
+    ticket_owner = channel.guild.get_member(ticket['user_id'])
+    if ticket_owner:
+        await channel.set_permissions(ticket_owner, read_messages=True, send_messages=False)
+
+    base_name = channel.name.removeprefix("closed-").removeprefix("on-hold-")
+    target_name = _truncate_discord_text(f"closed-{base_name}", 100, "closed-ticket")
+    if channel.name != target_name:
+        await channel.edit(name=target_name, reason=f"Ticket closed by {actor}")
+
+    database.update_ticket_status(ticket['ticket_id'], 'closed', actor.id)
+    await _sync_ticket_control_message(channel, ticket['ticket_id'], source_message=source_message)
+
+    description = f"this ticket was closed by {actor.mention}."
+    if reason:
+        description += f"\n\n**reason:** {sanitize_text(reason)}"
+    await channel.send(
+        embed=discord.Embed(
+            title="ticket closed",
+            description=description,
+            color=discord.Color.dark_gray(),
+            timestamp=datetime.now(timezone.utc),
+        )
+    )
+    return "closed"
+
+
+async def _reopen_ticket(channel, ticket, actor, source_message=None):
+    """Reopen a closed or paused ticket and restore the owner's write access."""
+    database.update_ticket_status(ticket['ticket_id'], 'open')
+
+    base_name = channel.name.removeprefix("closed-").removeprefix("on-hold-")
+    target_name = _truncate_discord_text(base_name, 100, "ticket")
+    if channel.name != target_name:
+        await channel.edit(name=target_name, reason=f"Ticket reopened by {actor}")
+
+    ticket_owner = channel.guild.get_member(ticket['user_id'])
+    if ticket_owner:
+        await channel.set_permissions(ticket_owner, read_messages=True, send_messages=True)
+
+    await _sync_ticket_control_message(channel, ticket['ticket_id'], source_message=source_message)
+    await channel.send(
+        embed=discord.Embed(
+            title="ticket reopened",
+            description=f"this ticket was reopened by {actor.mention}.",
+            color=discord.Color.dark_gray(),
+            timestamp=datetime.now(timezone.utc),
+        )
+    )
 
 
 async def _sync_ticket_access_role():
@@ -589,7 +934,7 @@ class TicketCloseConfirmationView(discord.ui.View):
         self.source_view = source_view
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != security_config.bot_owner_id:
+        if not is_bot_owner(interaction.user):
             await interaction.response.send_message(
                 "only the bot owner can manage this ticket.",
                 ephemeral=True,
@@ -597,86 +942,73 @@ class TicketCloseConfirmationView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label="put on hold", style=discord.ButtonStyle.gray)
-    async def put_on_hold(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ticket = database.get_ticket(self.ticket_id)
-        if not ticket:
-            await interaction.response.edit_message(content="ticket not found.", view=None)
-            return
-
-        channel = interaction.channel
-        try:
-            ticket_owner = interaction.guild.get_member(ticket['user_id'])
-            if ticket_owner:
-                await channel.set_permissions(ticket_owner, read_messages=True, send_messages=False)
-
-            base_name = channel.name.removeprefix("closed-").removeprefix("on-hold-")
-            await channel.edit(name=f"on-hold-{base_name}")
-            database.update_ticket_status(self.ticket_id, 'hold', interaction.user.id)
-
-            if self.source_message is not None and self.source_view is not None:
-                self.source_view._sync_button_state('hold')
-                await self.source_message.edit(view=self.source_view)
-            await channel.send(
-                embed=discord.Embed(
-                    title="ticket on hold",
-                    description=f"this ticket was put on hold by {interaction.user.mention}.",
-                    color=discord.Color.dark_gray(),
-                    timestamp=interaction.created_at,
-                )
-            )
-            await interaction.response.edit_message(content="ticket placed on hold.", view=None)
-        except discord.Forbidden:
-            await interaction.response.edit_message(
-                content="i don't have permission to put this ticket on hold.",
-                view=None,
-            )
-
-    @discord.ui.button(label="delete ticket", style=discord.ButtonStyle.danger)
-    async def delete_ticket_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ticket = database.get_ticket(self.ticket_id)
+    @discord.ui.button(label="close ticket", style=discord.ButtonStyle.gray)
+    async def close_keep_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = _resolve_ticket_record(interaction.channel.id, self.ticket_id)
         if not ticket:
             await interaction.response.edit_message(content="ticket not found.", view=None)
             return
 
         await interaction.response.defer(ephemeral=True)
-        channel = interaction.channel
-        transcript_channel = interaction.guild.get_channel(TICKET_TRANSCRIPT_CHANNEL_ID)
-        if transcript_channel is None:
-            try:
-                transcript_channel = await interaction.client.fetch_channel(TICKET_TRANSCRIPT_CHANNEL_ID)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                transcript_channel = None
-
-        if transcript_channel is None or not isinstance(transcript_channel, discord.abc.Messageable):
-            await interaction.followup.send(
-                "the transcript channel is unavailable, so the ticket was not deleted.",
-                ephemeral=True,
+        try:
+            await _close_ticket(
+                interaction.channel,
+                ticket,
+                interaction.user,
+                delete_channel=False,
+                source_message=self.source_message,
             )
+            await interaction.edit_original_response(content="ticket closed.", view=None)
+        except discord.Forbidden:
+            await interaction.edit_original_response(
+                content="i don't have permission to close this ticket.",
+                view=None,
+            )
+
+    @discord.ui.button(label="pause ticket", style=discord.ButtonStyle.gray)
+    async def put_on_hold(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = _resolve_ticket_record(interaction.channel.id, self.ticket_id)
+        if not ticket:
+            await interaction.response.edit_message(content="ticket not found.", view=None)
             return
 
+        await interaction.response.defer(ephemeral=True)
         try:
-            transcript_parts = await _build_ticket_transcript_parts(channel, ticket)
-            log_message = (
-                "ticket transcript\n"
-                f"ticket id: `{self.ticket_id.lower()}`\n"
-                f"ticket owner: <@{ticket['user_id']}>\n"
-                f"deleted by: {interaction.user.mention}"
+            await _pause_ticket(
+                interaction.channel,
+                ticket,
+                interaction.user,
+                source_message=self.source_message,
             )
-            for index, transcript_part in enumerate(transcript_parts, start=1):
-                filename = f"{self.ticket_id.lower()}-transcript-part-{index}.txt"
-                await transcript_channel.send(
-                    content=log_message if index == 1 else f"continued transcript for `{self.ticket_id.lower()}`",
-                    file=discord.File(io.BytesIO(transcript_part), filename=filename),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+            await interaction.edit_original_response(content="ticket paused.", view=None)
+        except discord.Forbidden:
+            await interaction.edit_original_response(
+                content="i don't have permission to pause this ticket.",
+                view=None,
+            )
 
+    @discord.ui.button(label="delete + transcript", style=discord.ButtonStyle.danger)
+    async def delete_ticket_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = _resolve_ticket_record(interaction.channel.id, self.ticket_id)
+        if not ticket:
+            await interaction.response.edit_message(content="ticket not found.", view=None)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await _close_ticket(
+                interaction.channel,
+                ticket,
+                interaction.user,
+                delete_channel=True,
+                source_message=self.source_message,
+            )
             await interaction.followup.send(
                 "transcript saved. deleting the ticket channel.",
                 ephemeral=True,
             )
-            await channel.delete(reason=f"ticket deleted by bot owner {interaction.user} ({interaction.user.id})")
-            database.delete_ticket(self.ticket_id)
+        except RuntimeError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
         except (discord.Forbidden, discord.HTTPException) as error:
             logging.exception("could not save transcript or delete ticket: %s", error)
             await interaction.followup.send(
@@ -686,7 +1018,7 @@ class TicketCloseConfirmationView(discord.ui.View):
 
     @discord.ui.button(label="cancel", style=discord.ButtonStyle.gray)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="ticket close cancelled.", view=None)
+        await interaction.response.edit_message(content="ticket action cancelled.", view=None)
 
 
 class TicketReviewRequestView(discord.ui.View):
@@ -697,97 +1029,132 @@ class TicketReviewRequestView(discord.ui.View):
 
     @discord.ui.button(label="review ticket", style=discord.ButtonStyle.gray)
     async def review_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != security_config.bot_owner_id:
+        if not is_bot_owner(interaction.user):
             await interaction.response.send_message(
                 "only the bot owner can review this request.",
                 ephemeral=True,
             )
             return
 
-        ticket = database.get_ticket(self.ticket_id)
+        ticket = _resolve_ticket_record(interaction.channel.id, self.ticket_id)
         if not ticket:
             await interaction.response.send_message("ticket not found.", ephemeral=True)
             return
 
         await interaction.response.send_message(
             "are you sure? choose what you want to do with this ticket.",
-            view=TicketCloseConfirmationView(self.ticket_id),
+            view=TicketCloseConfirmationView(ticket['ticket_id']),
             ephemeral=True,
         )
 
 
 class TicketManagementView(discord.ui.View):
-    """View with ticket management buttons."""
-    def __init__(self, ticket_id):
+    """Owner-only ticket management buttons attached inside ticket channels."""
+    def __init__(self, ticket_id=None):
         super().__init__(timeout=None)
         self.ticket_id = ticket_id
-        ticket = database.get_ticket(ticket_id)
+        ticket = database.get_ticket(ticket_id) if ticket_id else None
         self._sync_button_state(ticket['status'] if ticket else 'open')
 
     def _sync_button_state(self, status):
+        is_closed = status == 'closed'
         is_inactive = status in {'closed', 'hold'}
         for child in self.children:
-            if getattr(child, "custom_id", None) == "bot1_close_ticket":
+            custom_id = getattr(child, "custom_id", None)
+            if custom_id == "bot1_close_ticket":
+                child.disabled = is_closed
+            elif custom_id == "bot1_pause_ticket":
                 child.disabled = is_inactive
-            elif getattr(child, "custom_id", None) == "bot1_reopen_ticket":
+            elif custom_id == "bot1_reopen_ticket":
                 child.disabled = not is_inactive
+
+    async def _require_owner(self, interaction: discord.Interaction):
+        if not is_bot_owner(interaction.user):
+            await interaction.response.send_message(
+                "only the bot owner can manage this ticket.",
+                ephemeral=True,
+            )
+            return None
+        ticket = _resolve_ticket_record(interaction.channel.id, self.ticket_id)
+        if not ticket:
+            await interaction.response.send_message("ticket not found.", ephemeral=True)
+            return None
+        return ticket
 
     @discord.ui.button(label="close ticket", style=discord.ButtonStyle.gray, custom_id="bot1_close_ticket")
     async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ticket = database.get_ticket(self.ticket_id)
+        ticket = await self._require_owner(interaction)
         if not ticket:
-            await interaction.response.send_message("ticket not found.", ephemeral=True)
             return
-
-        if interaction.user.id != security_config.bot_owner_id:
-            await interaction.response.send_message(
-                "only the bot owner can use the close button.",
-                ephemeral=True,
-            )
-            return
-
         await interaction.response.send_message(
-            "are you sure? choose what you want to do with this ticket.",
-            view=TicketCloseConfirmationView(self.ticket_id, interaction.message, self),
+            "choose what you want to do with this ticket.",
+            view=TicketCloseConfirmationView(ticket['ticket_id'], interaction.message, self),
             ephemeral=True,
         )
 
+    @discord.ui.button(label="pause ticket", style=discord.ButtonStyle.gray, custom_id="bot1_pause_ticket")
+    async def pause_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = await self._require_owner(interaction)
+        if not ticket:
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await _pause_ticket(
+                interaction.channel,
+                ticket,
+                interaction.user,
+                source_message=interaction.message,
+            )
+            await interaction.followup.send("ticket paused.", ephemeral=True)
+        except discord.Forbidden:
+            await interaction.followup.send("i don't have permission to pause this ticket.", ephemeral=True)
+
     @discord.ui.button(label="reopen ticket", style=discord.ButtonStyle.gray, custom_id="bot1_reopen_ticket")
     async def reopen_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ticket = database.get_ticket(self.ticket_id)
+        ticket = await self._require_owner(interaction)
         if not ticket:
-            await interaction.response.send_message("ticket not found.", ephemeral=True)
             return
-
-        has_permission = interaction.user.guild_permissions.manage_channels
-        if not has_permission:
-            await interaction.response.send_message("only staff can reopen tickets.", ephemeral=True)
-            return
-
-        database.update_ticket_status(self.ticket_id, 'open')
-
-        channel = interaction.channel
+        await interaction.response.defer(ephemeral=True)
         try:
-            new_name = channel.name.removeprefix('closed-').removeprefix('on-hold-')
-            await channel.edit(name=new_name)
-            
-            ticket_owner = interaction.guild.get_member(ticket['user_id'])
-            if ticket_owner:
-                await channel.set_permissions(ticket_owner, read_messages=True, send_messages=True)
-
-            embed = discord.Embed(
-                title="ticket reopened",
-                description=f"this ticket was reopened by {interaction.user.mention}.",
-                color=discord.Color.dark_gray(),
-                timestamp=interaction.created_at
+            await _reopen_ticket(
+                interaction.channel,
+                ticket,
+                interaction.user,
+                source_message=interaction.message,
             )
-            await interaction.response.send_message(embed=embed)
-
-            self._sync_button_state('open')
-            await interaction.message.edit(view=self)
-
+            await interaction.followup.send("ticket reopened.", ephemeral=True)
         except discord.Forbidden:
-            await interaction.response.send_message("i don't have permission to modify this channel.", ephemeral=True)
+            await interaction.followup.send("i don't have permission to modify this channel.", ephemeral=True)
+
+    @discord.ui.button(label="export transcript", style=discord.ButtonStyle.gray, custom_id="bot1_export_transcript")
+    async def export_transcript(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = await self._require_owner(interaction)
+        if not ticket:
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        transcript_parts = await _build_ticket_transcript_parts(
+            interaction.channel,
+            ticket,
+            exported_by=f"{interaction.user} ({interaction.user.id})",
+        )
+        total_parts = len(transcript_parts)
+        files = [
+            discord.File(io.BytesIO(part), filename=build_transcript_filename(ticket['ticket_id'], idx, total_parts))
+            for idx, part in enumerate(transcript_parts[:10], start=1)
+        ]
+        log_note = ""
+        transcript_channel = await _resolve_ticket_transcript_channel(interaction.guild)
+        if transcript_channel is not None:
+            try:
+                await _upload_transcript_to_channel(transcript_channel, ticket, transcript_parts, interaction.user)
+                log_note = f" also posted to <#{TICKET_TRANSCRIPT_CHANNEL_ID}>."
+            except (discord.Forbidden, discord.HTTPException):
+                log_note = " (couldn't post to the transcript log channel.)"
+        await interaction.followup.send(
+            f"transcript exported for `{ticket['ticket_id']}`.{log_note}",
+            files=files,
+            ephemeral=True,
+        )
 
 
 async def restore_existing_ticket_views():
@@ -814,23 +1181,7 @@ async def restore_existing_ticket_views():
             continue
 
         try:
-            control_message = None
-            async for message in channel.history(
-                limit=50,
-                after=discord.Object(id=channel.id),
-                oldest_first=True,
-            ):
-                if message.author.id != bot.user.id:
-                    continue
-                component_ids = {
-                    getattr(component, "custom_id", None)
-                    for row in message.components
-                    for component in getattr(row, "children", [])
-                }
-                if "bot1_close_ticket" in component_ids:
-                    control_message = message
-                    break
-
+            control_message = await _find_ticket_control_message(channel)
             view = TicketManagementView(ticket['ticket_id'])
             if control_message:
                 await control_message.edit(view=view)
@@ -1223,7 +1574,7 @@ class DynamicCommands(commands.Cog):
         print(f"[COMMAND CREATED] Command object created for .{name}")
         return cmd
 
-@tasks.loop(seconds=10)
+@tasks.loop(minutes=10)
 async def change_status():
     await bot.change_presence(status=discord.Status.idle, activity=discord.CustomActivity(name="dsc.gg/starbound . ݁˖"))
 
@@ -1332,8 +1683,19 @@ async def on_ready():
             await bot.add_cog(DynamicModals(bot))
 
         bot.add_view(ModMailManagementView())
-        bot.add_view(StaffApplicationView())
-        bot.add_view(TicketTypeDropdown())
+        bot.add_view(TicketManagementView())
+        if COMPONENTS_V2_AVAILABLE:
+            bot.add_view(TicketPanelView())
+            bot.add_view(StaffApplicationPanelView())
+        else:
+            bot.add_view(TicketTypeDropdown())
+            bot.add_view(StaffApplicationView())
+        if not globals().get("STAFF_PANEL_REFRESHED_ON_READY"):
+            globals()["STAFF_PANEL_REFRESHED_ON_READY"] = True
+            try:
+                await refresh_live_staff_panel()
+            except Exception:
+                logging.exception("Failed to refresh live staff application panel on startup")
         global SUGGESTION_VOTE_VIEW_REGISTERED
         if not SUGGESTION_VOTE_VIEW_REGISTERED:
             bot.add_view(SuggestionVoteView())
@@ -1635,8 +1997,8 @@ async def send_welcome_message(channel, member):
     embed = discord.Embed(
         description=(
             "⤷ welcome to starbound grp!\n\n"
-            "<#1511472399831400669> ✦ <#1534941159430946937>\n\n"
-            "> want to contribute? apply in <#1516955703238197259> !\n\n"
+            "<#1511472399831400669> ✦ <#1578876808366137484>\n\n"
+            "> want to contribute? apply in <#1579664849577967776> !\n\n"
             "your editor dreams await you here!"
         ),
         color=discord.Color.from_rgb(255, 244, 163),
@@ -1775,33 +2137,241 @@ async def reload_slash(interaction: discord.Interaction):
         print(f"Error during reload: {e}")
 
 
-@bot.tree.command(name="setup-tickets", description="Set up the ticket system panel")
-async def setup_tickets(interaction: discord.Interaction, channel: discord.TextChannel):
-    """Creates the ticket panel embed with dropdown."""
+class TicketPanelContentModal(discord.ui.Modal, title="edit ticket panel container"):
+    """Modal to edit the main ticket container's title, description, color, image, and footer."""
+    panel_title = discord.ui.TextInput(
+        label="panel title",
+        style=discord.TextStyle.short,
+        required=True,
+        max_length=256,
+    )
+    panel_description = discord.ui.TextInput(
+        label="panel description",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        max_length=2000,
+    )
+    accent_color = discord.ui.TextInput(
+        label="container accent color (hex, e.g. #2b2d31)",
+        style=discord.TextStyle.short,
+        required=True,
+        max_length=7,
+    )
+    image_url = discord.ui.TextInput(
+        label="banner image url (blank to remove)",
+        style=discord.TextStyle.short,
+        required=False,
+        max_length=1000,
+    )
+    footer = discord.ui.TextInput(
+        label="footer note (blank to remove)",
+        style=discord.TextStyle.short,
+        required=False,
+        max_length=300,
+    )
+
+    def __init__(self, editor_view=None):
+        super().__init__()
+        self.editor_view = editor_view
+        config = database.get_ticket_panel_config()
+        self.panel_title.default = config.get("title") or ""
+        self.panel_description.default = config.get("description") or ""
+        self.accent_color.default = format_hex_color(config.get("accent_color"))
+        self.image_url.default = config.get("image_url") or ""
+        self.footer.default = config.get("footer") or ""
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can edit the ticket panel container."):
+            return
+
+        parsed_color = parse_hex_color(self.accent_color.value)
+        if parsed_color is None:
+            await interaction.response.send_message(
+                "accent color must be a 6-digit hex value like `#2b2d31`.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            cleaned_image = normalize_image_url(self.image_url.value)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        await interaction.response.defer()
+        database.save_ticket_panel_config(
+            title=self.panel_title.value.strip(),
+            description=self.panel_description.value.strip(),
+            accent_color=f"#{parsed_color:06x}",
+            image_url=cleaned_image,
+            footer=self.footer.value.strip() or None,
+        )
+        refreshed, refresh_note = await refresh_live_ticket_panel()
+        status_note = f"saved! {refresh_note}" if refreshed else f"saved to database ({refresh_note})"
+        embed = _build_ticket_panel_editor_embed(status_note=status_note)
+        view = self.editor_view or TicketPanelEditorView()
+        await interaction.edit_original_response(embed=embed, view=view)
+
+
+class TicketPanelDropdownModal(discord.ui.Modal, title="edit ticket dropdown"):
+    """Modal to edit the ticket panel dropdown placeholder."""
+    dropdown_placeholder = discord.ui.TextInput(
+        label="dropdown placeholder text",
+        style=discord.TextStyle.short,
+        required=True,
+        max_length=150,
+    )
+
+    def __init__(self, editor_view=None):
+        super().__init__()
+        self.editor_view = editor_view
+        config = database.get_ticket_panel_config()
+        self.dropdown_placeholder.default = config.get("dropdown_placeholder") or "select a ticket type"
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can edit the ticket panel container."):
+            return
+
+        await interaction.response.defer()
+        database.save_ticket_panel_config(
+            dropdown_placeholder=self.dropdown_placeholder.value.strip() or "select a ticket type",
+        )
+        refreshed, refresh_note = await refresh_live_ticket_panel()
+        status_note = f"dropdown updated! {refresh_note}" if refreshed else f"saved to database ({refresh_note})"
+        embed = _build_ticket_panel_editor_embed(status_note=status_note)
+        view = self.editor_view or TicketPanelEditorView()
+        await interaction.edit_original_response(embed=embed, view=view)
+
+
+def _build_ticket_panel_editor_embed(status_note: Optional[str] = None) -> discord.Embed:
+    """Render an overview of the editable ticket container settings."""
+    config = database.get_ticket_panel_config()
+    ticket_types = database.get_all_ticket_types()
+    accent = parse_hex_color(config.get("accent_color"))
+    embed = discord.Embed(
+        title="ticket panel container editor",
+        description=status_note or "edit the ticket container's text, accent color, image, footer, or dropdown below. changes apply live.",
+        color=accent if accent is not None else discord.Color.dark_gray(),
+    )
+    embed.add_field(name="title", value=_truncate_discord_text(config.get("title"), 256, "none"), inline=True)
+    embed.add_field(name="accent color", value=f"`{format_hex_color(config.get('accent_color'))}`", inline=True)
+    embed.add_field(name="show options list", value="on" if config.get("show_categories", 1) else "off", inline=True)
+    embed.add_field(name="description", value=_truncate_discord_text(config.get("description"), 512, "none"), inline=False)
+    embed.add_field(name="footer", value=_truncate_discord_text(config.get("footer"), 256, "none"), inline=True)
+    embed.add_field(name="dropdown placeholder", value=_truncate_discord_text(config.get("dropdown_placeholder"), 150, "select a ticket type"), inline=True)
+    embed.add_field(name="ticket options", value=f"{len(ticket_types)} configured", inline=True)
+    embed.add_field(name="banner image", value=config.get("image_url") or "none", inline=False)
+
+    channel_id = config.get("channel_id")
+    message_id = config.get("message_id")
+    live_value = f"<#{channel_id}> (`{message_id}`)" if channel_id and message_id else "not posted yet — run `/setup-tickets`"
+    embed.add_field(name="live panel message", value=live_value, inline=False)
+    return embed
+
+
+class TicketPanelEditorView(discord.ui.View):
+    """Owner-only interactive editor for the ticket panel container."""
+    def __init__(self):
+        super().__init__(timeout=600)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_bot_owner(interaction.user):
+            await interaction.response.send_message(
+                "only the bot owner can edit the ticket panel container.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="edit text & style", style=discord.ButtonStyle.primary)
+    async def edit_content(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(TicketPanelContentModal(editor_view=self))
+
+    @discord.ui.button(label="edit dropdown", style=discord.ButtonStyle.secondary)
+    async def edit_dropdown(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(TicketPanelDropdownModal(editor_view=self))
+
+    @discord.ui.button(label="toggle options list", style=discord.ButtonStyle.secondary)
+    async def toggle_options_list(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        config = database.get_ticket_panel_config()
+        new_value = 0 if config.get("show_categories", 1) else 1
+        database.save_ticket_panel_config(show_categories=new_value)
+        refreshed, refresh_note = await refresh_live_ticket_panel()
+        state_label = "on" if new_value else "off"
+        note = f"options list turned **{state_label}**. {refresh_note}" if refreshed else f"options list turned **{state_label}** ({refresh_note})"
+        await interaction.edit_original_response(embed=_build_ticket_panel_editor_embed(status_note=note), view=self)
+
+    @discord.ui.button(label="refresh live panel", style=discord.ButtonStyle.secondary)
+    async def refresh_panel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        refreshed, refresh_note = await refresh_live_ticket_panel()
+        prefix = "refreshed!" if refreshed else "refresh skipped:"
+        await interaction.edit_original_response(
+            embed=_build_ticket_panel_editor_embed(status_note=f"{prefix} {refresh_note}"),
+            view=self,
+        )
+
+    @discord.ui.button(label="reset defaults", style=discord.ButtonStyle.danger)
+    async def reset_defaults(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        database.reset_ticket_panel_config()
+        refreshed, refresh_note = await refresh_live_ticket_panel()
+        note = f"reset to defaults. {refresh_note}" if refreshed else f"reset to defaults ({refresh_note})"
+        await interaction.edit_original_response(embed=_build_ticket_panel_editor_embed(status_note=note), view=self)
+
+
+@bot.tree.command(name="setup-tickets", description="Set up the ticket system panel container")
+async def setup_tickets(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None):
+    """Posts the main ticket panel container with all options."""
     if not has_bot_admin_access(interaction.user):
         await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
         return
 
+    target_channel = channel or interaction.channel
+    if not isinstance(target_channel, discord.TextChannel):
+        await interaction.response.send_message("Please select a text channel.", ephemeral=True)
+        return
+
     await interaction.response.defer(ephemeral=True)
     try:
-        async for message in channel.history(limit=50):
-            if message.author == bot.user and message.embeds:
-                if message.embeds[0].title == "starbound support tickets":
-                    try:
-                        await message.delete()
-                    except (discord.Forbidden, discord.NotFound):
-                        pass
-        
-        embed = discord.Embed(
-            title="starbound support tickets",
-            description="any questions, comments, or concerns? feel free to create a ticket and select the category you would like.",
-            color=discord.Color.dark_gray()
-        )
-        embed.set_image(url="https://cdn.discordapp.com/attachments/1261026210301870271/1456461559856365748/blinkiesCafe-Gv.gif?ex=69587307&is=69572187&hm=c9c4e493251091bd9dd7a8730e9d7ac7e13cb9e41abf0c69927cfb3e691cf72b&")
+        config = database.get_ticket_panel_config()
+        old_channel_id = config.get("channel_id")
+        old_message_id = config.get("message_id")
+        if old_channel_id and old_message_id:
+            old_channel = bot.get_channel(old_channel_id)
+            if old_channel is not None:
+                try:
+                    old_message = await old_channel.fetch_message(old_message_id)
+                    await old_message.delete()
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
 
-        view = TicketTypeDropdown()
-        await channel.send(embed=embed, view=view)
-        await interaction.followup.send(f"Ticket panel created in {channel.mention}!", ephemeral=True)
+        async for message in target_channel.history(limit=50):
+            if message.author != bot.user:
+                continue
+            is_legacy_panel = bool(message.embeds and message.embeds[0].title == "starbound support tickets")
+            has_ticket_select = "bot1_ticket_type_select" in extract_component_custom_ids(message.components)
+            if is_legacy_panel or has_ticket_select:
+                try:
+                    await message.delete()
+                except (discord.Forbidden, discord.NotFound):
+                    pass
+
+        if COMPONENTS_V2_AVAILABLE:
+            view = TicketPanelView(config=config)
+            sent_message = await target_channel.send(view=view)
+        else:
+            ticket_types = database.get_all_ticket_types()
+            view = TicketTypeDropdown()
+            sent_message = await target_channel.send(
+                embed=_build_legacy_ticket_panel_embed(config, ticket_types),
+                view=view,
+            )
+
+        bot.add_view(view)
+        database.save_ticket_panel_config(channel_id=target_channel.id, message_id=sent_message.id)
+        await interaction.followup.send(f"Ticket panel container created in {target_channel.mention}!", ephemeral=True)
     except discord.Forbidden:
         await interaction.followup.send("I don't have permission to send or manage messages in that channel.", ephemeral=True)
     except Exception as e:
@@ -1809,6 +2379,25 @@ async def setup_tickets(interaction: discord.Interaction, channel: discord.TextC
         import traceback
         traceback.print_exc()
         await interaction.followup.send("An error occurred while creating the ticket panel.", ephemeral=True)
+
+
+@bot.tree.command(name="edit-ticket-panel", description="(owner only) edit the ticket panel container")
+@app_commands.default_permissions(administrator=True)
+async def edit_ticket_panel(interaction: discord.Interaction):
+    """Open the interactive editor for the ticket panel container."""
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message(
+            "only the bot owner can edit the ticket panel container.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.send_message(
+        embed=_build_ticket_panel_editor_embed(),
+        view=TicketPanelEditorView(),
+        ephemeral=True,
+    )
+
 
 @bot.tree.command(name="add-ticket-type", description="Add a new ticket type")
 async def add_ticket_type(
@@ -1818,20 +2407,92 @@ async def add_ticket_type(
     emoji: Optional[str] = None,
     ping_role: Optional[discord.Role] = None
 ):
-    """Adds a new ticket type to the system."""
+    """Adds a new ticket type to the system and refreshes the panel container."""
     if not has_bot_admin_access(interaction.user):
         await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
         return
     try:
-        database.add_ticket_type(
+        row_id = database.add_ticket_type(
             name=name,
             description=description,
             emoji=emoji,
             ping_role_id=ping_role.id if ping_role else None
         )
-        await interaction.response.send_message(f"Ticket type '{name}' added successfully!", ephemeral=True)
+        if row_id is None:
+            await interaction.response.send_message(f"Could not add ticket type '{name}' (it may already exist).", ephemeral=True)
+            return
+        refreshed, refresh_note = await refresh_live_ticket_panel()
+        suffix = f" ({refresh_note})" if refreshed else ""
+        await interaction.response.send_message(f"Ticket type '{name}' added successfully!{suffix}", ephemeral=True)
     except Exception as e:
         await interaction.response.send_message(f"Failed to add ticket type: {e}", ephemeral=True)
+
+
+@bot.tree.command(name="edit-ticket-type", description="(owner only) edit an existing ticket option in the container")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    current_name="existing ticket option name to edit",
+    new_name="new option name",
+    description="new option description",
+    emoji="new option emoji",
+    ping_role="new role to ping when created",
+    clear_description="remove the option description",
+    clear_emoji="remove the option emoji",
+    clear_ping_role="remove the ping role",
+)
+async def edit_ticket_type(
+    interaction: discord.Interaction,
+    current_name: str,
+    new_name: Optional[str] = None,
+    description: Optional[str] = None,
+    emoji: Optional[str] = None,
+    ping_role: Optional[discord.Role] = None,
+    clear_description: bool = False,
+    clear_emoji: bool = False,
+    clear_ping_role: bool = False,
+):
+    """Edits an existing ticket option and updates the live ticket container."""
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the bot owner can edit ticket options.", ephemeral=True)
+        return
+
+    ticket_types = database.get_all_ticket_types()
+    ticket_type = next((tt for tt in ticket_types if tt['name'].lower() == current_name.lower()), None)
+    if not ticket_type:
+        await interaction.response.send_message(f"Ticket type '{current_name}' not found.", ephemeral=True)
+        return
+
+    updates = {}
+    if new_name is not None and new_name.strip():
+        updates["name"] = new_name.strip()
+    if clear_description:
+        updates["description"] = None
+    elif description is not None:
+        updates["description"] = description.strip() or None
+    if clear_emoji:
+        updates["emoji"] = None
+    elif emoji is not None:
+        updates["emoji"] = emoji.strip() or None
+    if clear_ping_role:
+        updates["ping_role_id"] = None
+    elif ping_role is not None:
+        updates["ping_role_id"] = ping_role.id
+
+    if not updates:
+        await interaction.response.send_message("No changes provided.", ephemeral=True)
+        return
+
+    if not database.update_ticket_type(ticket_type['id'], **updates):
+        await interaction.response.send_message("Failed to update ticket type (check for duplicate name).", ephemeral=True)
+        return
+
+    refreshed, refresh_note = await refresh_live_ticket_panel()
+    suffix = f" ({refresh_note})" if refreshed else ""
+    await interaction.response.send_message(
+        f"Updated ticket type '{updates.get('name', ticket_type['name'])}'!{suffix}",
+        ephemeral=True,
+    )
+
 
 @bot.tree.command(name="list-ticket-types", description="List all ticket types")
 async def list_ticket_types(interaction: discord.Interaction):
@@ -1847,7 +2508,7 @@ async def list_ticket_types(interaction: discord.Interaction):
         return
 
     embed = discord.Embed(
-        title=" Ticket Types",
+        title="Ticket Types",
         color=discord.Color.blue()
     )
 
@@ -1859,16 +2520,17 @@ async def list_ticket_types(interaction: discord.Interaction):
         value += f"Ping Role: {ping_role_text}"
 
         embed.add_field(
-            name=f"{tt['emoji'] or ''} {tt['name']}",
+            name=f"{tt['emoji'] or ''} {tt['name']}".strip(),
             value=value,
             inline=False
         )
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
+
 @bot.tree.command(name="delete-ticket-type", description="Delete a ticket type")
 async def delete_ticket_type(interaction: discord.Interaction, name: str):
-    """Deletes a ticket type by name."""
+    """Deletes a ticket type by name and refreshes the panel container."""
     if not has_bot_admin_access(interaction.user):
         await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
         return
@@ -1882,70 +2544,243 @@ async def delete_ticket_type(interaction: discord.Interaction, name: str):
             return
         
         database.delete_ticket_type(ticket_type['id'])
-        await interaction.response.send_message(f"Ticket type '{name}' deleted successfully!", ephemeral=True)
+        refreshed, refresh_note = await refresh_live_ticket_panel()
+        suffix = f" ({refresh_note})" if refreshed else ""
+        await interaction.response.send_message(f"Ticket type '{name}' deleted successfully!{suffix}", ephemeral=True)
     except Exception as e:
         await interaction.response.send_message(f"Failed to delete ticket type: {e}", ephemeral=True)
 
-@bot.tree.command(name="close", description="Close the current ticket")
-async def close_ticket(interaction: discord.Interaction):
-    """Closes the current ticket channel."""
-    channel_name = interaction.channel.name
-    if not any(channel_name.startswith(_ticket_type_slug(tt['name'])) or channel_name.startswith(f"closed-{_ticket_type_slug(tt['name'])}") for tt in database.get_all_ticket_types()):
-        await interaction.response.send_message("This command can only be used in ticket channels.", ephemeral=True)
+
+async def _handle_owner_close_ticket(
+    interaction: discord.Interaction,
+    reason: Optional[str] = None,
+    delete_channel: bool = False,
+):
+    """Shared owner-only close logic for /ticket-close and /close."""
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the bot owner can close tickets.", ephemeral=True)
         return
 
-    ticket = None
-    for t in database.get_all_tickets():
-        if t['channel_id'] == interaction.channel.id:
-            ticket = t
-            break
-    
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("this command can only be used inside a ticket channel.", ephemeral=True)
+        return
+
+    ticket = database.get_ticket_by_channel(interaction.channel.id)
     if not ticket:
-        await interaction.response.send_message("Ticket not found in database.", ephemeral=True)
+        await interaction.response.send_message("this command can only be used inside a ticket channel.", ephemeral=True)
         return
 
-    has_permission = (
-        interaction.user.id == ticket['user_id'] or
-        interaction.user.guild_permissions.manage_channels
+    await interaction.response.defer(ephemeral=True, thinking=delete_channel)
+    try:
+        outcome = await _close_ticket(
+            interaction.channel,
+            ticket,
+            interaction.user,
+            reason=reason,
+            delete_channel=delete_channel,
+        )
+        if outcome == "deleted":
+            await interaction.followup.send("transcript exported and ticket channel deleted.", ephemeral=True)
+        else:
+            await interaction.followup.send(f"ticket `{ticket['ticket_id']}` closed.", ephemeral=True)
+    except RuntimeError as error:
+        await interaction.followup.send(str(error), ephemeral=True)
+    except discord.Forbidden:
+        await interaction.followup.send("i don't have permission to modify or delete this channel.", ephemeral=True)
+    except discord.HTTPException as error:
+        logging.exception("failed to close ticket: %s", error)
+        await interaction.followup.send("i couldn't complete closing that ticket. please try again.", ephemeral=True)
+
+
+@bot.tree.command(name="ticket-close", description="(owner only) close the current ticket")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    reason="optional reason shown in the ticket",
+    delete_channel="save a transcript and permanently delete the channel (default false)",
+)
+async def ticket_close(
+    interaction: discord.Interaction,
+    reason: Optional[str] = None,
+    delete_channel: bool = False,
+):
+    """Owner-only slash command to close or delete a ticket."""
+    await _handle_owner_close_ticket(interaction, reason=reason, delete_channel=delete_channel)
+
+
+@bot.tree.command(name="close", description="(owner only) close the current ticket")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    reason="optional reason shown in the ticket",
+    delete_channel="save a transcript and permanently delete the channel (default false)",
+)
+async def close_ticket(
+    interaction: discord.Interaction,
+    reason: Optional[str] = None,
+    delete_channel: bool = False,
+):
+    """Owner-only alias to close the current ticket."""
+    await _handle_owner_close_ticket(interaction, reason=reason, delete_channel=delete_channel)
+
+
+@bot.tree.command(name="ticket-pause", description="(owner only) pause (put on hold) the current ticket")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(reason="optional reason for pausing this ticket")
+async def ticket_pause(interaction: discord.Interaction, reason: Optional[str] = None):
+    """Owner-only slash command to pause a ticket."""
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the bot owner can pause tickets.", ephemeral=True)
+        return
+
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("this command can only be used inside a ticket channel.", ephemeral=True)
+        return
+
+    ticket = database.get_ticket_by_channel(interaction.channel.id)
+    if not ticket:
+        await interaction.response.send_message("this command can only be used inside a ticket channel.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await _pause_ticket(interaction.channel, ticket, interaction.user, reason=reason)
+        await interaction.followup.send(f"ticket `{ticket['ticket_id']}` paused.", ephemeral=True)
+    except discord.Forbidden:
+        await interaction.followup.send("i don't have permission to pause this ticket.", ephemeral=True)
+    except discord.HTTPException as error:
+        logging.exception("failed to pause ticket: %s", error)
+        await interaction.followup.send("i couldn't pause this ticket right now.", ephemeral=True)
+
+
+@bot.tree.command(name="ticket-reopen", description="(owner only) reopen a closed or paused ticket")
+@app_commands.default_permissions(administrator=True)
+async def ticket_reopen(interaction: discord.Interaction):
+    """Owner-only slash command to reopen a closed or paused ticket."""
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the bot owner can reopen tickets.", ephemeral=True)
+        return
+
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("this command can only be used inside a ticket channel.", ephemeral=True)
+        return
+
+    ticket = database.get_ticket_by_channel(interaction.channel.id)
+    if not ticket:
+        await interaction.response.send_message("this command can only be used inside a ticket channel.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await _reopen_ticket(interaction.channel, ticket, interaction.user)
+        await interaction.followup.send(f"ticket `{ticket['ticket_id']}` reopened.", ephemeral=True)
+    except discord.Forbidden:
+        await interaction.followup.send("i don't have permission to reopen this ticket.", ephemeral=True)
+    except discord.HTTPException as error:
+        logging.exception("failed to reopen ticket: %s", error)
+        await interaction.followup.send("i couldn't reopen this ticket right now.", ephemeral=True)
+
+
+@bot.tree.command(name="ticket-transcript", description="(owner only) export a transcript of a ticket")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    destination="where to send the exported transcript",
+    channel="ticket channel to export (defaults to the current channel)",
+)
+@app_commands.choices(destination=[
+    app_commands.Choice(name="download & transcript channel", value="both"),
+    app_commands.Choice(name="private download only", value="download"),
+    app_commands.Choice(name="transcript channel only", value="log_channel"),
+])
+async def ticket_transcript(
+    interaction: discord.Interaction,
+    destination: str = "both",
+    channel: Optional[discord.TextChannel] = None,
+):
+    """Owner-only slash command to export a ticket transcript."""
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the bot owner can export ticket transcripts.", ephemeral=True)
+        return
+
+    target_channel = channel or interaction.channel
+    if not isinstance(target_channel, discord.TextChannel):
+        await interaction.response.send_message("please run this inside a ticket channel or pick one.", ephemeral=True)
+        return
+
+    ticket = database.get_ticket_by_channel(target_channel.id)
+    if not ticket:
+        await interaction.response.send_message("that channel is not a tracked ticket channel.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    transcript_parts = await _build_ticket_transcript_parts(
+        target_channel,
+        ticket,
+        exported_by=f"{interaction.user} ({interaction.user.id})",
+    )
+    total_parts = len(transcript_parts)
+
+    log_status = ""
+    if destination in ("log_channel", "both"):
+        transcript_channel = await _resolve_ticket_transcript_channel(interaction.guild)
+        if transcript_channel is None:
+            if destination == "log_channel":
+                await interaction.followup.send(
+                    "the configured transcript channel is unavailable.",
+                    ephemeral=True,
+                )
+                return
+            log_status = " (transcript log channel unavailable.)"
+        else:
+            try:
+                await _upload_transcript_to_channel(
+                    transcript_channel,
+                    ticket,
+                    transcript_parts,
+                    interaction.user,
+                )
+                log_status = f" posted to <#{TICKET_TRANSCRIPT_CHANNEL_ID}>."
+            except (discord.Forbidden, discord.HTTPException) as error:
+                logging.exception("failed to upload transcript to log channel: %s", error)
+                if destination == "log_channel":
+                    await interaction.followup.send(
+                        "i couldn't post the transcript to the transcript log channel.",
+                        ephemeral=True,
+                    )
+                    return
+                log_status = " (failed to post to transcript log channel.)"
+
+    if destination == "log_channel":
+        await interaction.followup.send(
+            f"transcript for `{ticket['ticket_id']}` exported to <#{TICKET_TRANSCRIPT_CHANNEL_ID}>.",
+            ephemeral=True,
+        )
+        return
+
+    files = [
+        discord.File(io.BytesIO(part), filename=build_transcript_filename(ticket['ticket_id'], idx, total_parts))
+        for idx, part in enumerate(transcript_parts[:10], start=1)
+    ]
+    extra_note = ""
+    if total_parts > 10:
+        extra_note = f" (showing first 10 of {total_parts} parts here.)"
+    await interaction.followup.send(
+        f"exported transcript for `{ticket['ticket_id']}`.{log_status}{extra_note}",
+        files=files,
+        ephemeral=True,
     )
 
-    if not has_permission:
-        await interaction.response.send_message("You don't have permission to close this ticket.", ephemeral=True)
-        return
 
-    database.update_ticket_status(ticket['ticket_id'], 'closed', interaction.user.id)
-
-    try:
-        if not channel_name.startswith('closed-'):
-            await interaction.channel.edit(name=f"closed-{channel_name}")
-        
-        ticket_owner = interaction.guild.get_member(ticket['user_id'])
-        if ticket_owner:
-            await interaction.channel.set_permissions(ticket_owner, read_messages=True, send_messages=False)
-
-        embed = discord.Embed(
-            title=" Ticket Closed",
-            description=f"This ticket was closed by {interaction.user.mention}",
-            color=discord.Color.red(),
-            timestamp=interaction.created_at
-        )
-        await interaction.response.send_message(embed=embed)
-
-    except discord.Forbidden:
-        await interaction.response.send_message("I don't have permission to modify this channel.", ephemeral=True)
-
-@bot.tree.command(name="my-tickets", description="View your open tickets")
+@bot.tree.command(name="my-tickets", description="View your active tickets")
 async def my_tickets(interaction: discord.Interaction):
-    """Shows the user's open tickets."""
-    tickets = database.get_user_tickets(interaction.user.id, 'open')
+    """Shows the user's open and paused tickets."""
+    tickets = database.get_user_tickets(interaction.user.id, 'open') + database.get_user_tickets(interaction.user.id, 'hold')
 
     if not tickets:
-        await interaction.response.send_message("You have no open tickets.", ephemeral=True)
+        await interaction.response.send_message("You have no active tickets.", ephemeral=True)
         return
 
     embed = discord.Embed(
-        title="open tickets",
-        color=discord.Color.blue()
+        title="active tickets",
+        color=discord.Color.dark_gray()
     )
 
     for ticket in tickets:
@@ -1956,8 +2791,9 @@ async def my_tickets(interaction: discord.Interaction):
                 break
 
         channel_mention = f"<#{ticket['channel_id']}>" if ticket['channel_id'] else "Channel not found"
+        status_label = "paused" if ticket['status'] == 'hold' else ticket['status']
         embed.add_field(
-            name=f"{ticket['ticket_id']} - {ticket_type['name'] if ticket_type else 'Unknown'}",
+            name=f"{ticket['ticket_id']} - {ticket_type['name'] if ticket_type else 'Unknown'} ({status_label})",
             value=f"**Title:** {ticket['title']}\n**Channel:** {channel_mention}\n**Created:** {_discord_relative_timestamp(ticket['created_at'])}",
             inline=False
         )
@@ -2632,6 +3468,10 @@ async def _forward_starmail_dm(message):
         allowed_mentions=discord.AllowedMentions.none(),
     )
     view.message_id = forwarded.id
+    try:
+        await message.reply("⭐", mention_author=False)
+    except discord.HTTPException:
+        logging.exception("Failed to send starmail DM acknowledgment")
 
 class ModMailManagementView(discord.ui.View):
     """View with modmail management buttons."""
@@ -2890,35 +3730,6 @@ class SuggestionVoteView(discord.ui.View):
     )
     async def downvote(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._vote(interaction, "downvote")
-
-
-COMPONENTS_V2_AVAILABLE = all(
-    hasattr(discord.ui, component_name)
-    for component_name in ("ActionRow", "LayoutView", "Container", "TextDisplay", "Separator")
-)
-
-if COMPONENTS_V2_AVAILABLE:
-    _ActionRowBase = discord.ui.ActionRow
-    _LayoutViewBase = discord.ui.LayoutView
-    _ContainerBase = discord.ui.Container
-    _TextDisplayBase = discord.ui.TextDisplay
-    _SeparatorBase = discord.ui.Separator
-else:
-    class _UnavailableComponentsV2:
-        def __init__(self, *children, **kwargs):
-            self.children = list(children)
-
-        @staticmethod
-        def button(**kwargs):
-            def decorator(callback):
-                return callback
-            return decorator
-
-    _ActionRowBase = _UnavailableComponentsV2
-    _LayoutViewBase = _UnavailableComponentsV2
-    _ContainerBase = _UnavailableComponentsV2
-    _TextDisplayBase = _UnavailableComponentsV2
-    _SeparatorBase = _UnavailableComponentsV2
 
 
 CLAIM_CHANNEL_ID = 1573808001373048882
@@ -3187,6 +3998,21 @@ class FeedbackModal(discord.ui.Modal, title="server feedback"):
 
 STAFF_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "staff_app_config.json")
 
+_DEFAULT_STAFF_OVERVIEW_TEXT = (
+    "**RESOURCE STAFF**\n"
+    "╰┈ **scenepack creator**\n"
+    "making scenepacks for the server/scenepack account.\n\n"
+    "╰┈ **resource/design contributer** \n"
+    "being a verified creator for the starbound website (presets, colorings, banners, images, more)\n\n"
+    "╰┈ **beta tester** \n"
+    "responsible for creating, testing, and sharing early access ideas for any part of starbound.\n\n"
+    "**SERVER STAFF**\n"
+    "╰┈ **moderator** \n"
+    "directing members to where to go & what they need, and working closely with the owner (isa) on server improvements and conflict.\n\n"
+    "╰┈ **actives monitor** \n"
+    "keeping the server active by pinging roles & asking questions/delivering info by a decent amount."
+)
+
 _DEFAULT_STAFF_CONFIG = {
     "embed_title": "join our staff team ‧₊˚",
     "embed_description": (
@@ -3200,6 +4026,14 @@ _DEFAULT_STAFF_CONFIG = {
         "click on \"apply 2\" to apply using our google form\n\n"
         "**(please ping @isabellaa.173 in the thread attached if you apply using the google form)**"
     ),
+    "accent_color": "#2b2d31",
+    "image_url": None,
+    "footer": None,
+    "overview_text": _DEFAULT_STAFF_OVERVIEW_TEXT,
+    "google_form_url": "https://forms.gle/14cD7CvUroFnWSKm9",
+    "submissions_channel_id": None,
+    "panel_channel_id": None,
+    "panel_message_id": None,
     "moderator_questions": [
         {"label": "discord username?", "placeholder": "your_username", "multiline": False, "required": True},
         {"label": "how active are you on discord?", "placeholder": "e.g., daily, a few times a week", "multiline": True, "required": True},
@@ -3217,312 +4051,1336 @@ _DEFAULT_STAFF_CONFIG = {
 }
 
 def load_staff_config() -> dict:
+    config = dict(_DEFAULT_STAFF_CONFIG)
     if os.path.exists(STAFF_CONFIG_PATH):
         try:
             with open(STAFF_CONFIG_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                config.update(saved)
         except Exception:
             pass
-    return dict(_DEFAULT_STAFF_CONFIG)
+    config["positions"] = normalize_staff_positions(
+        config,
+        _DEFAULT_STAFF_CONFIG["moderator_questions"],
+        _DEFAULT_STAFF_CONFIG["resource_questions"],
+    )
+    return config
+
 
 def save_staff_config(config: dict):
+    config["positions"] = normalize_staff_positions(
+        config,
+        _DEFAULT_STAFF_CONFIG["moderator_questions"],
+        _DEFAULT_STAFF_CONFIG["resource_questions"],
+    )
+    for pos in config["positions"]:
+        if pos["id"] == "moderator":
+            config["moderator_questions"] = [dict(q) for q in pos["questions"]]
+        elif pos["id"] == "resource_creator":
+            config["resource_questions"] = [dict(q) for q in pos["questions"]]
     with open(STAFF_CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
 
 
+def _get_staff_position(config: dict, identifier: str) -> Optional[dict]:
+    """Find a staff position by id or case-insensitive name."""
+    target = str(identifier or "").strip().lower()
+    for pos in config.get("positions", []):
+        if pos["id"].lower() == target or pos["name"].lower() == target:
+            return pos
+    return None
+
+
+_SEEN_STAFF_INTERACTION_IDS = deque(maxlen=200)
+
+
+def _claim_staff_interaction(interaction: discord.Interaction) -> bool:
+    """Return False if this interaction ID was already handled by this process."""
+    interaction_id = getattr(interaction, "id", None)
+    if interaction_id is None:
+        return True
+    if interaction_id in _SEEN_STAFF_INTERACTION_IDS:
+        return False
+    _SEEN_STAFF_INTERACTION_IDS.append(interaction_id)
+    return True
+
+
+async def _safe_send_interaction_message(interaction: discord.Interaction, *args, **kwargs):
+    """Send an interaction response, falling back to followup if already acknowledged."""
+    try:
+        await interaction.response.send_message(*args, **kwargs)
+    except discord.HTTPException as error:
+        if error.code != 40060:
+            raise
+        logging.warning(
+            "Interaction %s was already acknowledged before send_message; falling back to followup.send",
+            interaction.id,
+        )
+        await interaction.followup.send(*args, **kwargs)
+
+
+async def _handle_staff_overview(interaction: discord.Interaction):
+    if not _claim_staff_interaction(interaction):
+        return
+    config = load_staff_config()
+    overview_text = str(config.get("overview_text") or _DEFAULT_STAFF_OVERVIEW_TEXT).strip()
+    await _safe_send_interaction_message(
+        interaction,
+        content=_truncate_discord_text(overview_text, 2000, _DEFAULT_STAFF_OVERVIEW_TEXT),
+        ephemeral=True,
+    )
+
+
+async def _handle_staff_apply(interaction: discord.Interaction, submissions_channel_id: Optional[int] = None):
+    if not _claim_staff_interaction(interaction):
+        return
+    config = load_staff_config()
+    channel_id = submissions_channel_id or config.get("submissions_channel_id")
+
+    if not channel_id:
+        await _safe_send_interaction_message(
+            interaction,
+            content="The submissions channel is not set. An admin needs to run the `/post_apply_message` command first.",
+            ephemeral=True,
+        )
+        return
+
+    positions = config.get("positions", [])
+    if not positions:
+        await _safe_send_interaction_message(
+            interaction,
+            content="no staff positions are currently configured.",
+            ephemeral=True,
+        )
+        return
+
+    if len(positions) == 1:
+        await interaction.response.send_modal(DynamicStaffApplicationModal(positions[0], channel_id))
+        return
+
+    await _safe_send_interaction_message(
+        interaction,
+        content="select which staff position you'd like to apply for:",
+        view=StaffPositionSelectView(positions, channel_id),
+        ephemeral=True,
+    )
+
+
+class StaffApplicationActionRow(_ActionRowBase):
+    """Buttons rendered inside the staff application Components V2 Container."""
+
+    def __init__(self, submissions_channel_id: Optional[int] = None, google_form_url: Optional[str] = None):
+        super().__init__()
+        self.submissions_channel_id = submissions_channel_id
+        if google_form_url:
+            self.add_item(discord.ui.Button(label="apply 2", style=discord.ButtonStyle.link, url=google_form_url))
+
+    @discord.ui.button(label="overview", style=discord.ButtonStyle.secondary, custom_id="bot1_staff_app_overview_v2")
+    async def overview_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _handle_staff_overview(interaction)
+
+    @discord.ui.button(label="apply", style=discord.ButtonStyle.primary, custom_id="bot1_staff_app_apply_v2")
+    async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _handle_staff_apply(interaction, self.submissions_channel_id)
+
+
+class StaffApplicationPanelView(_LayoutViewBase):
+    """Main staff application panel rendered inside a Components V2 Container."""
+
+    def __init__(self, config: Optional[dict] = None, submissions_channel_id: Optional[int] = None):
+        super().__init__(timeout=None)
+        if not COMPONENTS_V2_AVAILABLE:
+            return
+        if config is None:
+            config = load_staff_config()
+        resolved_submissions_id = submissions_channel_id or config.get("submissions_channel_id")
+
+        accent = parse_hex_color(config.get("accent_color"))
+        if accent is None:
+            accent = 0x2b2d31
+
+        children = [
+            _TextDisplayBase(build_staff_panel_text(config)),
+        ]
+
+        image_url = config.get("image_url")
+        if image_url and _MediaGalleryBase is not None:
+            try:
+                children.append(_MediaGalleryBase(discord.MediaGalleryItem(image_url)))
+            except Exception as e:
+                print(f"Skipping invalid staff panel image URL: {e}")
+
+        form_url = str(config.get("google_form_url") or "").strip() or None
+        if form_url and not form_url.startswith(("https://", "http://")):
+            form_url = None
+
+        children.append(_SeparatorBase())
+        children.append(
+            StaffApplicationActionRow(
+                submissions_channel_id=resolved_submissions_id,
+                google_form_url=form_url,
+            )
+        )
+        self.add_item(_ContainerBase(*children, accent_color=accent))
+
+
 class StaffApplicationView(discord.ui.View):
-    def __init__(self, submissions_channel_id: int = None):
+    """Fallback view when Components V2 is unavailable."""
+
+    def __init__(self, submissions_channel_id: Optional[int] = None, google_form_url: Optional[str] = None):
         super().__init__(timeout=None)
         self.submissions_channel_id = submissions_channel_id
-        self.add_item(discord.ui.Button(label="apply 2", style=discord.ButtonStyle.link, url="https://forms.gle/14cD7CvUroFnWSKm9"))
+        if google_form_url is None:
+            google_form_url = load_staff_config().get("google_form_url")
+        if google_form_url and str(google_form_url).startswith(("https://", "http://")):
+            self.add_item(discord.ui.Button(label="apply 2", style=discord.ButtonStyle.link, url=google_form_url))
 
     @discord.ui.button(label="overview", style=discord.ButtonStyle.secondary, custom_id="staff_app_overview")
     async def overview_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message(
-            "**RESOURCE STAFF**\n"
-            "╰┈ **scenepack creator**\n"
-            "making scenepacks for the server/scenepack account.\n\n"
-            "╰┈ **resource/design contributer** \n"
-            "being a verified creator for the starbound website (presets, colorings, banners, images, more)\n\n"
-            "╰┈ **beta tester** \n"
-            "responsible for creating, testing, and sharing early access ideas for any part of starbound.\n\n"
-            "**SERVER STAFF**\n"
-            "╰┈ **moderator** \n"
-            "directing members to where to go & what they need, and working closely with the owner (isa) on server improvements and conflict.\n\n"
-            "╰┈ **actives monitor** \n"
-            "keeping the server active by pinging roles & asking questions/delivering info by a decent amount.",
-            ephemeral=True
-        )
+        await _handle_staff_overview(interaction)
 
     @discord.ui.button(label="apply", style=discord.ButtonStyle.primary, custom_id="staff_app_apply")
     async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        channel_id = self.submissions_channel_id
-        if not channel_id:
-            config = load_staff_config()
-            channel_id = config.get("submissions_channel_id")
-        
-        if not channel_id:
-            await interaction.response.send_message("The submissions channel is not set. An admin needs to run the `/post_apply_message` command first.", ephemeral=True)
-            return
-            
-        await interaction.response.send_modal(StaffApplicationInitialModal(channel_id))
+        await _handle_staff_apply(interaction, self.submissions_channel_id)
 
 
-class StaffApplicationInitialModal(discord.ui.Modal, title="staff application: choose position"):
-    position_choice = discord.ui.TextInput(
-        label="which position are you applying for?",
-        placeholder="moderator, resource creator, or other?",
-        required=True,
-        style=discord.TextStyle.short,
+def _build_legacy_staff_panel_embed(config: dict) -> discord.Embed:
+    """Fallback embed builder when Components V2 is unavailable."""
+    accent = parse_hex_color(config.get("accent_color"))
+    embed = discord.Embed(
+        title=config.get("embed_title", _DEFAULT_STAFF_CONFIG["embed_title"]),
+        description=config.get("embed_description", _DEFAULT_STAFF_CONFIG["embed_description"]),
+        color=accent if accent is not None else discord.Color.light_grey(),
     )
+    if config.get("image_url"):
+        embed.set_image(url=config["image_url"])
+    if config.get("footer"):
+        embed.set_footer(text=config["footer"])
+    return embed
 
-    def __init__(self, submissions_channel_id: int):
-        super().__init__()
-        self.submissions_channel_id = submissions_channel_id
 
-    async def on_submit(self, interaction: discord.Interaction):
-        choice = sanitize_text(self.position_choice.value).lower().strip()
+async def refresh_live_staff_panel():
+    """Update the live posted staff application container in place if one exists."""
+    config = load_staff_config()
+    channel_id = config.get("panel_channel_id")
+    message_id = config.get("panel_message_id")
+    if not channel_id or not message_id:
+        return False, "no live staff application panel is recorded yet. run `/post_apply_message` to post one."
 
-        if "moderator" in choice:
-            view = discord.ui.View(timeout=300)
-            button = discord.ui.Button(label="continue moderator application", style=discord.ButtonStyle.primary)
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            channel = None
+    if channel is None or not isinstance(channel, discord.abc.Messageable):
+        return False, "the recorded staff application channel is unavailable. run `/post_apply_message` to repost."
 
-            async def moderator_callback(interaction: discord.Interaction):
-                await interaction.response.send_modal(ModeratorApplicationModal(self.submissions_channel_id))
+    try:
+        message = await channel.fetch_message(message_id)
+    except discord.NotFound:
+        return False, "the recorded staff application message was deleted. run `/post_apply_message` to post a new one."
+    except (discord.Forbidden, discord.HTTPException) as error:
+        return False, f"couldn't fetch the staff application message ({error})."
 
-            button.callback = moderator_callback
-            view.add_item(button)
-            await interaction.response.send_message("great! please continue to the moderator application.", view=view, ephemeral=True)
-
-        elif "resource creator" in choice or "other" in choice:
-            view = discord.ui.View(timeout=300)
-            button = discord.ui.Button(label="continue resource creator application", style=discord.ButtonStyle.primary)
-
-            async def resource_creator_callback(interaction: discord.Interaction):
-                await interaction.response.send_modal(ResourceCreatorApplicationModal(self.submissions_channel_id))
-
-            button.callback = resource_creator_callback
-            view.add_item(button)
-            await interaction.response.send_message("great! please continue to the resource creator application.", view=view, ephemeral=True)
-
+    try:
+        if COMPONENTS_V2_AVAILABLE:
+            view = StaffApplicationPanelView(config=config)
+            await message.edit(view=view)
+            bot.add_view(view)
         else:
+            view = StaffApplicationView(config.get("submissions_channel_id"), config.get("google_form_url"))
+            await message.edit(embed=_build_legacy_staff_panel_embed(config), view=view)
+            bot.add_view(view)
+        return True, f"updated live staff application container in <#{channel_id}>."
+    except (discord.Forbidden, discord.HTTPException) as error:
+        return False, f"couldn't edit the existing staff application message ({error}). run `/post_apply_message` to repost it."
+
+
+class StaffPositionSelect(discord.ui.Select):
+    """Applicant dropdown to choose which staff position to apply for."""
+
+    def __init__(self, positions: list[dict], submissions_channel_id: int):
+        self.submissions_channel_id = submissions_channel_id
+        options = []
+        for pos in positions[:25]:
+            kwargs = {
+                "label": _truncate_discord_text(pos["name"], 100, "position"),
+                "value": pos["id"],
+            }
+            if pos.get("description"):
+                kwargs["description"] = _truncate_discord_text(pos["description"], 100, "")
+            if pos.get("emoji"):
+                kwargs["emoji"] = pos["emoji"]
+            try:
+                options.append(discord.SelectOption(**kwargs))
+            except Exception:
+                kwargs.pop("emoji", None)
+                options.append(discord.SelectOption(**kwargs))
+
+        super().__init__(
+            placeholder="select a staff position...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        config = load_staff_config()
+        position = _get_staff_position(config, self.values[0])
+        if not position:
             await interaction.response.send_message(
-                "please choose 'moderator', 'resource creator', or 'other'.",
-                ephemeral=True
+                "that staff position is no longer available.",
+                ephemeral=True,
             )
+            return
+        await interaction.response.send_modal(
+            DynamicStaffApplicationModal(position, self.submissions_channel_id)
+        )
 
 
-class ModeratorApplicationModal(discord.ui.Modal):
-    def __init__(self, submissions_channel_id: int):
-        super().__init__(title="staff application: moderator")
+class StaffPositionSelectView(discord.ui.View):
+    """Ephemeral view holding the staff position dropdown."""
+
+    def __init__(self, positions: list[dict], submissions_channel_id: int):
+        super().__init__(timeout=300)
+        self.add_item(StaffPositionSelect(positions, submissions_channel_id))
+
+
+async def _resolve_staff_submissions_channel(guild, channel_id: int):
+    channel = guild.get_channel(channel_id) if guild else None
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            channel = None
+    return channel if isinstance(channel, discord.abc.Messageable) else None
+
+
+class DynamicStaffApplicationModal(discord.ui.Modal):
+    """Application form rendered dynamically from any configured staff position."""
+
+    def __init__(self, position: dict, submissions_channel_id: int):
+        super().__init__(
+            title=_truncate_discord_text(f"staff application: {position['name']}", 45, "staff application")
+        )
+        self.position = position
         self.submissions_channel_id = submissions_channel_id
-        config = load_staff_config()
         self._fields = []
-        for q in config.get("moderator_questions", _DEFAULT_STAFF_CONFIG["moderator_questions"]):
+        self._field_labels = []
+        for q in (position.get("questions") or [])[:5]:
+            label_text = _truncate_discord_text(q.get("label"), 45, "question")
+            try:
+                max_length = max(1, min(int(q.get("max_length", 1000) or 1000), 4000))
+            except (TypeError, ValueError):
+                max_length = 1000
             ti = discord.ui.TextInput(
-                label=q["label"][:45],
+                label=label_text,
                 placeholder=q.get("placeholder", "") or discord.utils.MISSING,
                 required=q.get("required", True),
-                style=discord.TextStyle.paragraph if q.get("multiline") else discord.TextStyle.short,
-                max_length=1000,
+                style=discord.TextStyle.paragraph if q.get("multiline", True) else discord.TextStyle.short,
+                max_length=max_length,
             )
             self.add_item(ti)
             self._fields.append(ti)
+            self._field_labels.append(label_text)
 
     async def on_submit(self, interaction: discord.Interaction):
-        approval_channel = interaction.guild.get_channel(self.submissions_channel_id)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        approval_channel = await _resolve_staff_submissions_channel(interaction.guild, self.submissions_channel_id)
         if not approval_channel:
-            await interaction.response.send_message("error: submissions channel not found. please contact an admin.", ephemeral=True)
+            await interaction.followup.send("error: submissions channel not found. please contact an admin.", ephemeral=True)
             return
 
-        embed = discord.Embed(title="new moderator application", color=discord.Color.blue())
+        color_value = parse_hex_color(self.position.get("color"))
+        embed = discord.Embed(
+            title=_truncate_discord_text(f"new {self.position['name']} application", 256, "new staff application"),
+            color=color_value if color_value is not None else discord.Color.blue(),
+        )
         embed.add_field(name="applicant", value=interaction.user.mention, inline=False)
-        for field in self._fields:
+        for label_text, field in zip(self._field_labels, self._fields):
             if field.value:
-                embed.add_field(name=field.label, value=sanitize_text(field.value), inline=False)
+                safe_value = sanitize_text(field.value)
+                embed.add_field(
+                    name=label_text,
+                    value=_truncate_discord_text(safe_value, 1024, "No response"),
+                    inline=False,
+                )
         embed.set_footer(text=f"user id: {interaction.user.id}")
 
         try:
             await approval_channel.send(embed=embed)
-            await interaction.response.send_message("your moderator application has been submitted for review!", ephemeral=True)
-        except discord.Forbidden:
-            await interaction.response.send_message("i don't have permission to send messages in the approval channel.", ephemeral=True)
-        except Exception as e:
-            await interaction.response.send_message(f"an error occurred: {e}", ephemeral=True)
-
-
-class ResourceCreatorApplicationModal(discord.ui.Modal):
-    def __init__(self, submissions_channel_id: int):
-        super().__init__(title="staff application: resource creator/other")
-        self.submissions_channel_id = submissions_channel_id
-        config = load_staff_config()
-        self._fields = []
-        for q in config.get("resource_questions", _DEFAULT_STAFF_CONFIG["resource_questions"]):
-            ti = discord.ui.TextInput(
-                label=q["label"][:45],
-                placeholder=q.get("placeholder", "") or discord.utils.MISSING,
-                required=q.get("required", True),
-                style=discord.TextStyle.paragraph if q.get("multiline") else discord.TextStyle.short,
-                max_length=1000,
+            await interaction.followup.send(
+                f"your **{self.position['name']}** application has been submitted for review!",
+                ephemeral=True,
             )
-            self.add_item(ti)
-            self._fields.append(ti)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        approval_channel = interaction.guild.get_channel(self.submissions_channel_id)
-        if not approval_channel:
-            await interaction.response.send_message("error: submissions channel not found. please contact an admin.", ephemeral=True)
-            return
-
-        embed = discord.Embed(title="new resource creator/other application", color=discord.Color.purple())
-        embed.add_field(name="applicant", value=interaction.user.mention, inline=False)
-        for field in self._fields:
-            if field.value:
-                embed.add_field(name=field.label, value=sanitize_text(field.value), inline=False)
-        embed.set_footer(text=f"user id: {interaction.user.id}")
-
-        try:
-            await approval_channel.send(embed=embed)
-            await interaction.response.send_message("your resource creator/other application has been submitted for review!", ephemeral=True)
         except discord.Forbidden:
-            await interaction.response.send_message("i don't have permission to send messages in the approval channel.", ephemeral=True)
+            await interaction.followup.send("i don't have permission to send messages in the approval channel.", ephemeral=True)
         except Exception as e:
-            await interaction.response.send_message(f"an error occurred: {e}", ephemeral=True)
+            await interaction.followup.send(f"an error occurred: {e}", ephemeral=True)
 
 
 class StaffEmbedEditorModal(discord.ui.Modal):
-    title = "edit: staff application embed"
+    title = "edit: staff application container"
     embed_title = discord.ui.TextInput(
-        label="embed title",
+        label="container title",
         style=discord.TextStyle.short,
         required=True,
         max_length=256,
     )
     embed_description = discord.ui.TextInput(
-        label="embed description",
+        label="container description",
         style=discord.TextStyle.paragraph,
         required=True,
         max_length=2000,
     )
+    accent_color = discord.ui.TextInput(
+        label="container accent color (hex, e.g. #2b2d31)",
+        style=discord.TextStyle.short,
+        required=True,
+        max_length=7,
+    )
+    image_url = discord.ui.TextInput(
+        label="banner image url (blank to remove)",
+        style=discord.TextStyle.short,
+        required=False,
+        max_length=1000,
+    )
+    footer = discord.ui.TextInput(
+        label="footer note (blank to remove)",
+        style=discord.TextStyle.short,
+        required=False,
+        max_length=300,
+    )
 
-    def __init__(self):
+    def __init__(self, editor_view=None):
         super().__init__()
+        self.editor_view = editor_view
         config = load_staff_config()
         self.embed_title.default = config.get("embed_title", "")
         self.embed_description.default = config.get("embed_description", "")
+        self.accent_color.default = format_hex_color(config.get("accent_color"))
+        self.image_url.default = config.get("image_url") or ""
+        self.footer.default = config.get("footer") or ""
 
     async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can edit the staff application container."):
+            return
+
+        parsed_color = parse_hex_color(self.accent_color.value)
+        if parsed_color is None:
+            await interaction.response.send_message(
+                "accent color must be a 6-digit hex value like `#2b2d31`.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            cleaned_image = normalize_image_url(self.image_url.value)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        await interaction.response.defer(thinking=self.editor_view is None, ephemeral=self.editor_view is None)
         config = load_staff_config()
-        config["embed_title"] = self.embed_title.value
-        config["embed_description"] = self.embed_description.value
+        config["embed_title"] = self.embed_title.value.strip()
+        config["embed_description"] = self.embed_description.value.strip()
+        config["accent_color"] = f"#{parsed_color:06x}"
+        config["image_url"] = cleaned_image
+        config["footer"] = self.footer.value.strip() or None
         save_staff_config(config)
-        await interaction.response.send_message("embed updated. changes will apply next time you run `/post_apply_message`.", ephemeral=True)
+
+        refreshed, refresh_note = await refresh_live_staff_panel()
+        status_note = f"saved! {refresh_note}" if refreshed else f"saved ({refresh_note})"
+        if self.editor_view is not None:
+            await interaction.edit_original_response(
+                embed=_build_staff_panel_editor_embed(status_note=status_note),
+                view=self.editor_view,
+            )
+        else:
+            await interaction.followup.send(status_note, ephemeral=True)
 
 
-class ModeratorQuestionsEditorModal(discord.ui.Modal):
-    title = "edit: moderator questions"
-    q1 = discord.ui.TextInput(label="question 1 label", style=discord.TextStyle.short, required=True, max_length=45)
-    q2 = discord.ui.TextInput(label="question 2 label", style=discord.TextStyle.short, required=True, max_length=45)
-    q3 = discord.ui.TextInput(label="question 3 label", style=discord.TextStyle.short, required=True, max_length=45)
-    q4 = discord.ui.TextInput(label="question 4 label", style=discord.TextStyle.short, required=True, max_length=45)
-    q5 = discord.ui.TextInput(label="question 5 label (optional)", style=discord.TextStyle.short, required=False, max_length=45)
+class StaffOverviewAndFormModal(discord.ui.Modal, title="edit: overview text & form link"):
+    overview_text = discord.ui.TextInput(
+        label="overview button text",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        max_length=2000,
+    )
+    google_form_url = discord.ui.TextInput(
+        label="apply 2 link url (blank to hide button)",
+        style=discord.TextStyle.short,
+        required=False,
+        max_length=500,
+    )
 
-    def __init__(self):
+    def __init__(self, editor_view=None):
         super().__init__()
+        self.editor_view = editor_view
         config = load_staff_config()
-        questions = config.get("moderator_questions", _DEFAULT_STAFF_CONFIG["moderator_questions"])
+        self.overview_text.default = config.get("overview_text") or _DEFAULT_STAFF_OVERVIEW_TEXT
+        self.google_form_url.default = config.get("google_form_url") or ""
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can edit the staff application container."):
+            return
+
+        try:
+            cleaned_url = normalize_image_url(self.google_form_url.value)
+        except ValueError:
+            await interaction.response.send_message(
+                "form url must start with `https://` or `http://` (or leave blank to hide `apply 2`).",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=self.editor_view is None, ephemeral=self.editor_view is None)
+        config = load_staff_config()
+        config["overview_text"] = self.overview_text.value.strip()
+        config["google_form_url"] = cleaned_url
+        save_staff_config(config)
+
+        refreshed, refresh_note = await refresh_live_staff_panel()
+        status_note = f"overview & form link updated! {refresh_note}" if refreshed else f"saved ({refresh_note})"
+        if self.editor_view is not None:
+            await interaction.edit_original_response(
+                embed=_build_staff_panel_editor_embed(status_note=status_note),
+                view=self.editor_view,
+            )
+        else:
+            await interaction.followup.send(status_note, ephemeral=True)
+
+
+class PositionQuestionsEditorModal(discord.ui.Modal):
+    """Edit up to 5 question labels for any configured staff position."""
+    q1 = discord.ui.TextInput(label="question 1 label", style=discord.TextStyle.short, required=True, max_length=45)
+    q2 = discord.ui.TextInput(label="question 2 label (blank to remove)", style=discord.TextStyle.short, required=False, max_length=45)
+    q3 = discord.ui.TextInput(label="question 3 label (blank to remove)", style=discord.TextStyle.short, required=False, max_length=45)
+    q4 = discord.ui.TextInput(label="question 4 label (blank to remove)", style=discord.TextStyle.short, required=False, max_length=45)
+    q5 = discord.ui.TextInput(label="question 5 label (blank to remove)", style=discord.TextStyle.short, required=False, max_length=45)
+
+    def __init__(self, position_id: str, editor_view=None, manager_view=None):
+        config = load_staff_config()
+        position = _get_staff_position(config, position_id)
+        pos_name = position["name"] if position else position_id
+        super().__init__(title=_truncate_discord_text(f"edit questions: {pos_name}", 45, "edit questions"))
+        self.position_id = position["id"] if position else position_id
+        self.editor_view = editor_view
+        self.manager_view = manager_view
+        questions = (position or {}).get("questions", [])
         fields = [self.q1, self.q2, self.q3, self.q4, self.q5]
         for i, f in enumerate(fields):
             if i < len(questions):
                 f.default = questions[i]["label"]
 
     async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can manage staff positions."):
+            return
+
         config = load_staff_config()
-        existing = config.get("moderator_questions", list(_DEFAULT_STAFF_CONFIG["moderator_questions"]))
+        position = _get_staff_position(config, self.position_id)
+        if not position:
+            await interaction.response.send_message("staff position not found.", ephemeral=True)
+            return
+
+        existing = position.get("questions", [])
         new_labels = [self.q1.value, self.q2.value, self.q3.value, self.q4.value, self.q5.value]
-        for i, label in enumerate(new_labels):
-            if label and i < len(existing):
-                existing[i]["label"] = label
-        config["moderator_questions"] = existing
+        updated_questions = []
+        for i, raw_label in enumerate(new_labels):
+            label = str(raw_label or "").strip()
+            if not label:
+                continue
+            if i < len(existing):
+                q = dict(existing[i])
+                q["label"] = _truncate_discord_text(label, 45, "question")
+            else:
+                q = {"label": _truncate_discord_text(label, 45, "question"), "placeholder": "", "multiline": True, "required": True}
+            updated_questions.append(q)
+
+        position["questions"] = updated_questions
         save_staff_config(config)
-        await interaction.response.send_message("moderator questions updated.", ephemeral=True)
+        note = f"updated questions for **{position['name']}** ({len(updated_questions)} question(s))."
+        if self.manager_view is not None:
+            await _safe_edit_interaction_message(
+                interaction,
+                embed=_build_staff_positions_manager_embed(status_note=note),
+                view=StaffPositionsManagerView(editor_view=self.editor_view),
+            )
+        elif self.editor_view is not None:
+            await _safe_edit_interaction_message(
+                interaction,
+                embed=_build_staff_panel_editor_embed(status_note=note),
+                view=self.editor_view,
+            )
+        else:
+            await _safe_send_interaction_message(interaction, note, ephemeral=True)
 
 
-class ResourceQuestionsEditorModal(discord.ui.Modal, title="edit: resource creator questions"):
-    q1 = discord.ui.TextInput(label="question 1 label", style=discord.TextStyle.short, required=True, max_length=45)
-    q2 = discord.ui.TextInput(label="question 2 label", style=discord.TextStyle.short, required=True, max_length=45)
-    q3 = discord.ui.TextInput(label="question 3 label", style=discord.TextStyle.short, required=True, max_length=45)
-    q4 = discord.ui.TextInput(label="question 4 label", style=discord.TextStyle.short, required=True, max_length=45)
-    q5 = discord.ui.TextInput(label="question 5 label (optional)", style=discord.TextStyle.short, required=False, max_length=45)
+class AddStaffPositionModal(discord.ui.Modal, title="add staff position"):
+    """Modal to create a new staff position with its own custom questions."""
+    pos_name = discord.ui.TextInput(
+        label="position name",
+        placeholder="e.g. activity monitor, gfx artist",
+        style=discord.TextStyle.short,
+        required=True,
+        max_length=100,
+    )
+    pos_description = discord.ui.TextInput(
+        label="short description (shown in dropdown)",
+        placeholder="e.g. keep chat active and host events",
+        style=discord.TextStyle.short,
+        required=False,
+        max_length=100,
+    )
+    pos_questions = discord.ui.TextInput(
+        label="questions (1 per line, max 5)",
+        placeholder="discord username?\nhow active are you?\nwhy do you want this role?\nadditional notes? (optional)",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        max_length=1000,
+    )
+    pos_emoji = discord.ui.TextInput(
+        label="emoji (optional)",
+        placeholder="e.g. ⭐",
+        style=discord.TextStyle.short,
+        required=False,
+        max_length=32,
+    )
+    pos_color = discord.ui.TextInput(
+        label="submission embed hex color (optional)",
+        placeholder="#5865f2",
+        style=discord.TextStyle.short,
+        required=False,
+        max_length=7,
+    )
 
-    def __init__(self):
+    def __init__(self, editor_view=None, manager_view=None):
         super().__init__()
-        config = load_staff_config()
-        questions = config.get("resource_questions", _DEFAULT_STAFF_CONFIG["resource_questions"])
-        fields = [self.q1, self.q2, self.q3, self.q4, self.q5]
-        for i, f in enumerate(fields):
-            if i < len(questions):
-                f.default = questions[i]["label"]
+        self.editor_view = editor_view
+        self.manager_view = manager_view
 
     async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can manage staff positions."):
+            return
+
+        name = self.pos_name.value.strip()
+        if not name:
+            await interaction.response.send_message("position name cannot be empty.", ephemeral=True)
+            return
+
+        try:
+            questions = parse_questions_lines(self.pos_questions.value)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        color_str = "#5865f2"
+        if self.pos_color.value.strip():
+            parsed_color = parse_hex_color(self.pos_color.value)
+            if parsed_color is None:
+                await interaction.response.send_message("hex color must be 6 digits like `#5865f2`.", ephemeral=True)
+                return
+            color_str = f"#{parsed_color:06x}"
+
         config = load_staff_config()
-        existing = config.get("resource_questions", list(_DEFAULT_STAFF_CONFIG["resource_questions"]))
-        new_labels = [self.q1.value, self.q2.value, self.q3.value, self.q4.value, self.q5.value]
-        for i, label in enumerate(new_labels):
-            if label and i < len(existing):
-                existing[i]["label"] = label
-        config["resource_questions"] = existing
+        if _get_staff_position(config, name):
+            await interaction.response.send_message(f"a position named `{name}` already exists.", ephemeral=True)
+            return
+
+        existing_ids = [p["id"] for p in config.get("positions", [])]
+        new_pos = {
+            "id": slugify_position_id(name, existing_ids),
+            "name": _truncate_discord_text(name, 100, "position"),
+            "description": _truncate_discord_text(self.pos_description.value, 100, "") if self.pos_description.value.strip() else "",
+            "emoji": self.pos_emoji.value.strip() or None,
+            "color": color_str,
+            "questions": questions,
+        }
+        config["positions"].append(new_pos)
         save_staff_config(config)
-        await interaction.response.send_message("resource creator questions updated.", ephemeral=True)
+        note = f"added position **{new_pos['name']}** with **{len(questions)}** question(s)."
+
+        if self.manager_view is not None:
+            await _safe_edit_interaction_message(
+                interaction,
+                embed=_build_staff_positions_manager_embed(status_note=note),
+                view=StaffPositionsManagerView(editor_view=self.editor_view),
+            )
+        elif self.editor_view is not None:
+            await _safe_edit_interaction_message(
+                interaction,
+                embed=_build_staff_panel_editor_embed(status_note=note),
+                view=self.editor_view,
+            )
+        else:
+            await _safe_send_interaction_message(interaction, note, ephemeral=True)
 
 
-@bot.tree.command(name="post_apply_message", description="posts the staff application message in a channel you choose.")
-async def post_apply_message(interaction: discord.Interaction, channel: discord.TextChannel, submissions_channel: discord.TextChannel):
+class EditStaffPositionDetailsModal(discord.ui.Modal):
+    """Edit a staff position's name, description, emoji, and embed color."""
+    pos_name = discord.ui.TextInput(label="position name", style=discord.TextStyle.short, required=True, max_length=100)
+    pos_description = discord.ui.TextInput(label="short description (optional)", style=discord.TextStyle.short, required=False, max_length=100)
+    pos_emoji = discord.ui.TextInput(label="emoji (blank to remove)", style=discord.TextStyle.short, required=False, max_length=32)
+    pos_color = discord.ui.TextInput(label="submission embed hex color", style=discord.TextStyle.short, required=True, max_length=7)
+
+    def __init__(self, position_id: str, editor_view=None, manager_view=None):
+        config = load_staff_config()
+        position = _get_staff_position(config, position_id)
+        pos_name = position["name"] if position else position_id
+        super().__init__(title=_truncate_discord_text(f"edit position: {pos_name}", 45, "edit position"))
+        self.position_id = position["id"] if position else position_id
+        self.editor_view = editor_view
+        self.manager_view = manager_view
+        if position:
+            self.pos_name.default = position.get("name", "")
+            self.pos_description.default = position.get("description", "")
+            self.pos_emoji.default = position.get("emoji") or ""
+            self.pos_color.default = format_hex_color(position.get("color"), "#5865f2")
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can manage staff positions."):
+            return
+
+        parsed_color = parse_hex_color(self.pos_color.value)
+        if parsed_color is None:
+            await interaction.response.send_message("hex color must be 6 digits like `#5865f2`.", ephemeral=True)
+            return
+
+        config = load_staff_config()
+        position = _get_staff_position(config, self.position_id)
+        if not position:
+            await interaction.response.send_message("staff position not found.", ephemeral=True)
+            return
+
+        position["name"] = _truncate_discord_text(self.pos_name.value, 100, position["name"])
+        position["description"] = _truncate_discord_text(self.pos_description.value, 100, "") if self.pos_description.value.strip() else ""
+        position["emoji"] = self.pos_emoji.value.strip() or None
+        position["color"] = f"#{parsed_color:06x}"
+        save_staff_config(config)
+        note = f"updated details for **{position['name']}**."
+
+        if self.manager_view is not None:
+            await _safe_edit_interaction_message(
+                interaction,
+                embed=_build_staff_positions_manager_embed(status_note=note),
+                view=StaffPositionsManagerView(editor_view=self.editor_view),
+            )
+        else:
+            await _safe_send_interaction_message(interaction, note, ephemeral=True)
+
+
+def _build_staff_positions_manager_embed(status_note: Optional[str] = None) -> discord.Embed:
+    """Render an overview of all configured staff positions and their questions."""
+    config = load_staff_config()
+    positions = config.get("positions", [])
+    embed = discord.Embed(
+        title="staff positions & questions manager",
+        description=status_note or "add new staff positions or pick an existing position below to edit its details or questions.",
+        color=discord.Color.dark_gray(),
+    )
+    for pos in positions[:25]:
+        q_lines = "\n".join(
+            f"{idx}. {q['label']}" + (" *(optional)*" if not q.get("required", True) else "")
+            for idx, q in enumerate(pos.get("questions", []), start=1)
+        ) or "no questions"
+        prefix = f"{pos['emoji']} " if pos.get("emoji") else ""
+        desc_line = f"*{pos['description']}*\n" if pos.get("description") else ""
+        embed.add_field(
+            name=f"{prefix}{pos['name']} (`{pos['id']}`)",
+            value=_truncate_discord_text(f"{desc_line}{q_lines}", 1024, "none"),
+            inline=False,
+        )
+    return embed
+
+
+def _interaction_age_seconds(interaction: discord.Interaction) -> Optional[float]:
+    """Return elapsed seconds since Discord created this interaction, if known."""
+    created_at = getattr(interaction, "created_at", None)
+    if created_at is None:
+        return None
+    return (discord.utils.utcnow() - created_at).total_seconds()
+
+
+async def _safe_send_modal(
+    interaction: discord.Interaction,
+    modal: discord.ui.Modal,
+    *,
+    fallback_command: str = "/edit_staff_application",
+):
+    """Send a modal and log/explain 40060 or 10062 failures with interaction timing."""
+    try:
+        await interaction.response.send_modal(modal)
+    except discord.HTTPException as error:
+        age_seconds = _interaction_age_seconds(interaction)
+        age_str = f"{age_seconds:.2f}" if age_seconds is not None else "unknown"
+        logging.error(
+            "send_modal(%s) failed for interaction %s (custom_id=%s, code=%s, age_s=%s, is_done=%s)",
+            type(modal).__name__,
+            getattr(interaction, "id", None),
+            getattr(interaction, "custom_id", None),
+            error.code,
+            age_str,
+            interaction.response.is_done(),
+        )
+        if error.code == 40060:
+            try:
+                await interaction.followup.send(
+                    f"couldn't open `{modal.title}` because Discord said this button click was already acknowledged (`40060`). "
+                    f"try running `{fallback_command}` directly (and make sure no older copy of the bot is still online).",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
+            return
+        raise
+
+
+async def _safe_edit_interaction_message(interaction: discord.Interaction, **kwargs):
+    """Edit a component interaction's message, recovering via webhook if already acknowledged."""
+    try:
+        await interaction.response.edit_message(**kwargs)
+    except discord.HTTPException as error:
+        if error.code == 10062:
+            age_seconds = _interaction_age_seconds(interaction)
+            logging.error(
+                "Interaction %s expired before edit_message (code 10062, age_s=%s)",
+                getattr(interaction, "id", None),
+                f"{age_seconds:.2f}" if age_seconds is not None else "unknown",
+            )
+            raise
+        if error.code != 40060:
+            raise
+        logging.warning(
+            "Interaction %s was already acknowledged before edit_message; falling back to edit_original_response",
+            interaction.id,
+        )
+        await interaction.edit_original_response(**kwargs)
+
+
+class StaffPositionManageSelect(discord.ui.Select):
+    """Dropdown inside StaffPositionsManagerView to choose a position to edit/delete."""
+
+    def __init__(self, positions: list[dict]):
+        options = [
+            discord.SelectOption(
+                label=_truncate_discord_text(pos["name"], 100, "position"),
+                value=pos["id"],
+                description=_truncate_discord_text(f"{len(pos.get('questions', []))} question(s)", 100, ""),
+            )
+            for pos in positions[:25]
+        ]
+        super().__init__(
+            placeholder="select a position to edit or remove...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if not _claim_staff_interaction(interaction):
+            return
+        view = self.view
+        editor_view = getattr(view, "editor_view", None)
+        pos_id = self.values[0]
+        config = load_staff_config()
+        position = _get_staff_position(config, pos_id)
+        if not position:
+            await interaction.response.send_message("position not found.", ephemeral=True)
+            return
+        await _safe_edit_interaction_message(
+            interaction,
+            embed=_build_staff_positions_manager_embed(status_note=f"managing **{position['name']}** (`{position['id']}`)"),
+            view=StaffPositionActionView(position["id"], editor_view=editor_view),
+        )
+
+
+class StaffPositionActionView(discord.ui.View):
+    """Per-position action buttons (edit questions, edit details, delete, back)."""
+
+    def __init__(self, position_id: str, editor_view=None):
+        super().__init__(timeout=600)
+        self.position_id = position_id
+        self.editor_view = editor_view
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_bot_owner(interaction.user):
+            await interaction.response.send_message("only the bot owner can manage staff positions.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="edit questions", style=discord.ButtonStyle.primary)
+    async def edit_questions(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _claim_staff_interaction(interaction):
+            return
+        await _safe_send_modal(
+            interaction,
+            PositionQuestionsEditorModal(self.position_id, editor_view=self.editor_view, manager_view=self),
+            fallback_command="/edit_position_questions",
+        )
+
+    @discord.ui.button(label="edit details", style=discord.ButtonStyle.secondary)
+    async def edit_details(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _claim_staff_interaction(interaction):
+            return
+        await _safe_send_modal(
+            interaction,
+            EditStaffPositionDetailsModal(self.position_id, editor_view=self.editor_view, manager_view=self),
+            fallback_command="/edit_staff_application",
+        )
+
+    @discord.ui.button(label="delete position", style=discord.ButtonStyle.danger)
+    async def delete_position(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _claim_staff_interaction(interaction):
+            return
+        config = load_staff_config()
+        positions = config.get("positions", [])
+        if len(positions) <= 1:
+            await _safe_edit_interaction_message(
+                interaction,
+                embed=_build_staff_positions_manager_embed(status_note="cannot delete the last remaining staff position."),
+                view=self,
+            )
+            return
+        target = _get_staff_position(config, self.position_id)
+        if not target:
+            await _safe_edit_interaction_message(
+                interaction,
+                embed=_build_staff_positions_manager_embed(status_note="position was already removed."),
+                view=StaffPositionsManagerView(editor_view=self.editor_view),
+            )
+            return
+        config["positions"] = [p for p in positions if p["id"] != target["id"]]
+        save_staff_config(config)
+        await _safe_edit_interaction_message(
+            interaction,
+            embed=_build_staff_positions_manager_embed(status_note=f"deleted position **{target['name']}**."),
+            view=StaffPositionsManagerView(editor_view=self.editor_view),
+        )
+
+    @discord.ui.button(label="back", style=discord.ButtonStyle.secondary)
+    async def go_back(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _safe_edit_interaction_message(
+            interaction,
+            embed=_build_staff_positions_manager_embed(),
+            view=StaffPositionsManagerView(editor_view=self.editor_view),
+        )
+
+
+class StaffPositionsManagerView(discord.ui.View):
+    """Interactive owner view to add, inspect, edit, and remove staff positions."""
+
+    def __init__(self, editor_view=None):
+        super().__init__(timeout=600)
+        self.editor_view = editor_view
+        positions = load_staff_config().get("positions", [])
+        if positions:
+            self.add_item(StaffPositionManageSelect(positions))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_bot_owner(interaction.user):
+            await interaction.response.send_message("only the bot owner can manage staff positions.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="add position", style=discord.ButtonStyle.success, row=1)
+    async def add_position(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _claim_staff_interaction(interaction):
+            return
+        await _safe_send_modal(
+            interaction,
+            AddStaffPositionModal(editor_view=self.editor_view, manager_view=self),
+            fallback_command="/add_staff_position",
+        )
+
+    @discord.ui.button(label="back to container editor", style=discord.ButtonStyle.secondary, row=1)
+    async def back_to_editor(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _claim_staff_interaction(interaction):
+            return
+        await _safe_edit_interaction_message(
+            interaction,
+            embed=_build_staff_panel_editor_embed(),
+            view=self.editor_view or StaffPanelEditorView(),
+        )
+
+
+def _build_staff_panel_editor_embed(status_note: Optional[str] = None) -> discord.Embed:
+    """Render an overview of the editable staff application container settings."""
+    config = load_staff_config()
+    positions = config.get("positions", [])
+    accent = parse_hex_color(config.get("accent_color"))
+    embed = discord.Embed(
+        title="staff application container editor",
+        description=status_note or "edit the staff application container's text, accent color, image, footer, overview popup, form link, or positions below. changes apply live.",
+        color=accent if accent is not None else discord.Color.dark_gray(),
+    )
+    embed.add_field(name="title", value=_truncate_discord_text(config.get("embed_title"), 256, "none"), inline=True)
+    embed.add_field(name="accent color", value=f"`{format_hex_color(config.get('accent_color'))}`", inline=True)
+    embed.add_field(name="apply 2 url", value=_truncate_discord_text(config.get("google_form_url"), 200, "hidden"), inline=True)
+    embed.add_field(name="description", value=_truncate_discord_text(config.get("embed_description"), 512, "none"), inline=False)
+    embed.add_field(name="footer", value=_truncate_discord_text(config.get("footer"), 256, "none"), inline=True)
+    sub_id = config.get("submissions_channel_id")
+    embed.add_field(name="submissions channel", value=f"<#{sub_id}>" if sub_id else "not set", inline=True)
+    pos_names = ", ".join(pos["name"] for pos in positions) if positions else "none"
+    embed.add_field(name=f"positions ({len(positions)})", value=_truncate_discord_text(pos_names, 256, "none"), inline=True)
+    embed.add_field(name="banner image", value=config.get("image_url") or "none", inline=False)
+
+    panel_ch = config.get("panel_channel_id")
+    panel_msg = config.get("panel_message_id")
+    live_value = f"<#{panel_ch}> (`{panel_msg}`)" if panel_ch and panel_msg else "not posted yet — run `/post_apply_message`"
+    embed.add_field(name="live panel message", value=live_value, inline=False)
+    return embed
+
+
+class StaffPanelEditorView(discord.ui.View):
+    """Owner-only interactive editor for the staff application container."""
+
+    def __init__(self):
+        super().__init__(timeout=600)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_bot_owner(interaction.user):
+            await interaction.response.send_message(
+                "only the bot owner can edit the staff application container.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="edit text & style", style=discord.ButtonStyle.primary, row=0)
+    async def edit_container(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _claim_staff_interaction(interaction):
+            return
+        await _safe_send_modal(
+            interaction,
+            StaffEmbedEditorModal(editor_view=self),
+            fallback_command="/edit_staff_application",
+        )
+
+    @discord.ui.button(label="edit overview & form", style=discord.ButtonStyle.secondary, row=0)
+    async def edit_overview_and_form(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _claim_staff_interaction(interaction):
+            return
+        await _safe_send_modal(
+            interaction,
+            StaffOverviewAndFormModal(editor_view=self),
+            fallback_command="/edit_staff_application",
+        )
+
+    @discord.ui.button(label="manage positions", style=discord.ButtonStyle.secondary, row=0)
+    async def manage_positions(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _claim_staff_interaction(interaction):
+            return
+        await _safe_edit_interaction_message(
+            interaction,
+            embed=_build_staff_positions_manager_embed(),
+            view=StaffPositionsManagerView(editor_view=self),
+        )
+
+    @discord.ui.button(label="refresh live panel", style=discord.ButtonStyle.secondary, row=1)
+    async def refresh_panel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        refreshed, refresh_note = await refresh_live_staff_panel()
+        prefix = "refreshed!" if refreshed else "refresh skipped:"
+        await interaction.edit_original_response(
+            embed=_build_staff_panel_editor_embed(status_note=f"{prefix} {refresh_note}"),
+            view=self,
+        )
+
+    @discord.ui.button(label="reset defaults", style=discord.ButtonStyle.danger, row=1)
+    async def reset_defaults(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        current = load_staff_config()
+        reset_cfg = dict(_DEFAULT_STAFF_CONFIG)
+        reset_cfg["submissions_channel_id"] = current.get("submissions_channel_id")
+        reset_cfg["panel_channel_id"] = current.get("panel_channel_id")
+        reset_cfg["panel_message_id"] = current.get("panel_message_id")
+        save_staff_config(reset_cfg)
+        refreshed, refresh_note = await refresh_live_staff_panel()
+        note = f"reset to defaults. {refresh_note}" if refreshed else f"reset to defaults ({refresh_note})"
+        await interaction.edit_original_response(
+            embed=_build_staff_panel_editor_embed(status_note=note),
+            view=self,
+        )
+
+
+@bot.tree.command(name="post_apply_message", description="posts the staff application container in a channel you choose.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    channel="channel to post the staff application container in (defaults to this channel)",
+    submissions_channel="channel where submitted applications are sent (optional if already set)",
+)
+async def post_apply_message(
+    interaction: discord.Interaction,
+    channel: Optional[discord.TextChannel] = None,
+    submissions_channel: Optional[discord.TextChannel] = None,
+):
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the owner can use this command.", ephemeral=True)
+        return
+
+    target_channel = channel or interaction.channel
+    if not isinstance(target_channel, discord.TextChannel):
+        await interaction.response.send_message("please select a text channel.", ephemeral=True)
+        return
+
+    config = load_staff_config()
+    submissions_id = submissions_channel.id if submissions_channel else config.get("submissions_channel_id")
+    if not submissions_id:
+        await interaction.response.send_message(
+            "please specify `submissions_channel` the first time you post the staff application panel.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        old_channel_id = config.get("panel_channel_id")
+        old_message_id = config.get("panel_message_id")
+        if old_channel_id and old_message_id:
+            old_channel = bot.get_channel(old_channel_id)
+            if old_channel is not None:
+                try:
+                    old_message = await old_channel.fetch_message(old_message_id)
+                    await old_message.delete()
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
+
+        async for message in target_channel.history(limit=50):
+            if message.author != bot.user:
+                continue
+            has_apply_btn = bool(
+                {"staff_app_apply", "bot1_staff_app_apply_v2"} & extract_component_custom_ids(message.components)
+            )
+            is_legacy_embed = bool(message.embeds and message.embeds[0].title == config.get("embed_title"))
+            if has_apply_btn or is_legacy_embed:
+                try:
+                    await message.delete()
+                except (discord.Forbidden, discord.NotFound):
+                    pass
+
+        config["submissions_channel_id"] = submissions_id
+        if COMPONENTS_V2_AVAILABLE:
+            view = StaffApplicationPanelView(config=config, submissions_channel_id=submissions_id)
+            sent_message = await target_channel.send(view=view)
+        else:
+            view = StaffApplicationView(submissions_id, config.get("google_form_url"))
+            sent_message = await target_channel.send(
+                embed=_build_legacy_staff_panel_embed(config),
+                view=view,
+            )
+
+        bot.add_view(view)
+        config["panel_channel_id"] = target_channel.id
+        config["panel_message_id"] = sent_message.id
+        save_staff_config(config)
+        await interaction.followup.send(
+            f"staff application container posted in {target_channel.mention}. submissions will go to <#{submissions_id}>.",
+            ephemeral=True,
+        )
+    except discord.Forbidden:
+        await interaction.followup.send("i don't have permission to send or manage messages in that channel.", ephemeral=True)
+    except Exception as e:
+        await interaction.followup.send(f"an error occurred: {e}", ephemeral=True)
+
+
+@bot.tree.command(name="edit_staff_application", description="(owner only) edit the staff application container or questions.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.choices(section=[
+    app_commands.Choice(name="interactive editor", value="editor"),
+    app_commands.Choice(name="manage positions & questions", value="positions"),
+    app_commands.Choice(name="container (title, description, color, image, footer)", value="container"),
+    app_commands.Choice(name="overview popup & form link", value="overview_form"),
+    app_commands.Choice(name="moderator questions", value="moderator"),
+    app_commands.Choice(name="resource creator questions", value="resource"),
+])
+async def edit_staff_application(interaction: discord.Interaction, section: Optional[str] = None):
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the owner can use this command.", ephemeral=True)
+        return
+
+    if not section or section == "editor":
+        await _safe_send_interaction_message(
+            interaction,
+            embed=_build_staff_panel_editor_embed(),
+            view=StaffPanelEditorView(),
+            ephemeral=True,
+        )
+    elif section == "positions":
+        await _safe_send_interaction_message(
+            interaction,
+            embed=_build_staff_positions_manager_embed(),
+            view=StaffPositionsManagerView(),
+            ephemeral=True,
+        )
+    elif section in ("container", "embed"):
+        await interaction.response.send_modal(StaffEmbedEditorModal())
+    elif section == "overview_form":
+        await interaction.response.send_modal(StaffOverviewAndFormModal())
+    elif section == "moderator":
+        await interaction.response.send_modal(PositionQuestionsEditorModal("moderator"))
+    elif section == "resource":
+        await interaction.response.send_modal(PositionQuestionsEditorModal("resource_creator"))
+
+
+async def _staff_position_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    positions = load_staff_config().get("positions", [])
+    needle = current.lower()
+    return [
+        app_commands.Choice(name=pos["name"], value=pos["id"])
+        for pos in positions
+        if needle in pos["name"].lower() or needle in pos["id"].lower()
+    ][:25]
+
+
+@bot.tree.command(name="add_staff_position", description="(owner only) add a new staff position with its own questions.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    name="position name (leave all blank to open the interactive form)",
+    question_1="first question label",
+    question_2="second question label",
+    question_3="third question label",
+    question_4="fourth question label",
+    question_5="fifth question label",
+    description="short description shown in the position dropdown",
+    emoji="optional emoji for the dropdown",
+    color="optional hex color for submitted applications (e.g. #5865f2)",
+)
+async def add_staff_position(
+    interaction: discord.Interaction,
+    name: Optional[str] = None,
+    question_1: Optional[str] = None,
+    question_2: Optional[str] = None,
+    question_3: Optional[str] = None,
+    question_4: Optional[str] = None,
+    question_5: Optional[str] = None,
+    description: Optional[str] = None,
+    emoji: Optional[str] = None,
+    color: Optional[str] = None,
+):
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the owner can use this command.", ephemeral=True)
+        return
+
+    if not name:
+        await interaction.response.send_modal(AddStaffPositionModal())
+        return
+
+    raw_questions = [q.strip() for q in (question_1, question_2, question_3, question_4, question_5) if q and q.strip()]
+    if not raw_questions:
+        await interaction.response.send_message(
+            "provide at least `question_1` or run `/add_staff_position` with no arguments to open the form.",
+            ephemeral=True,
+        )
+        return
+
+    try:
+        questions = parse_questions_lines("\n".join(raw_questions))
+    except ValueError as error:
+        await interaction.response.send_message(str(error), ephemeral=True)
+        return
+
+    color_str = "#5865f2"
+    if color:
+        parsed_color = parse_hex_color(color)
+        if parsed_color is None:
+            await interaction.response.send_message("color must be a 6-digit hex value like `#5865f2`.", ephemeral=True)
+            return
+        color_str = f"#{parsed_color:06x}"
+
+    config = load_staff_config()
+    if _get_staff_position(config, name):
+        await interaction.response.send_message(f"a position named `{name}` already exists.", ephemeral=True)
+        return
+
+    existing_ids = [p["id"] for p in config.get("positions", [])]
+    new_pos = {
+        "id": slugify_position_id(name, existing_ids),
+        "name": _truncate_discord_text(name, 100, "position"),
+        "description": _truncate_discord_text(description, 100, "") if description else "",
+        "emoji": emoji.strip() if emoji else None,
+        "color": color_str,
+        "questions": questions,
+    }
+    config["positions"].append(new_pos)
+    save_staff_config(config)
+    await interaction.response.send_message(
+        f"added staff position **{new_pos['name']}** with **{len(questions)}** question(s).",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="edit_staff_position", description="(owner only) edit questions or details for a staff position.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.autocomplete(position=_staff_position_autocomplete)
+@app_commands.choices(mode=[
+    app_commands.Choice(name="edit questions", value="questions"),
+    app_commands.Choice(name="edit details (name, description, emoji, color)", value="details"),
+])
+async def edit_staff_position(
+    interaction: discord.Interaction,
+    position: str,
+    mode: str = "questions",
+):
     if not is_bot_owner(interaction.user):
         await interaction.response.send_message("only the owner can use this command.", ephemeral=True)
         return
 
     config = load_staff_config()
-    config["submissions_channel_id"] = submissions_channel.id
-    save_staff_config(config)
+    target = _get_staff_position(config, position)
+    if not target:
+        await interaction.response.send_message(f"staff position `{position}` not found.", ephemeral=True)
+        return
 
-    embed = discord.Embed(
-        title=config.get("embed_title", _DEFAULT_STAFF_CONFIG["embed_title"]),
-        description=config.get("embed_description", _DEFAULT_STAFF_CONFIG["embed_description"]),
-        color=discord.Color.light_grey()
-    )
-
-    view = StaffApplicationView(submissions_channel.id)
-
-    try:
-        await channel.send(embed=embed, view=view)
-        await interaction.response.send_message(
-            f"application message posted in {channel.mention}. submissions will go to {submissions_channel.mention}.",
-            ephemeral=True
-        )
-    except discord.Forbidden:
-        await interaction.response.send_message("i don't have permission to send messages in that channel.", ephemeral=True)
-    except Exception as e:
-        await interaction.response.send_message(f"an error occurred: {e}", ephemeral=True)
+    if mode == "details":
+        await interaction.response.send_modal(EditStaffPositionDetailsModal(target["id"]))
+    else:
+        await interaction.response.send_modal(PositionQuestionsEditorModal(target["id"]))
 
 
-@bot.tree.command(name="edit_staff_application", description="edit the staff application embed or modal questions.")
-@app_commands.choices(section=[
-    app_commands.Choice(name="embed (title + description)", value="embed"),
-    app_commands.Choice(name="moderator questions", value="moderator"),
-    app_commands.Choice(name="resource creator questions", value="resource"),
-])
-async def edit_staff_application(interaction: discord.Interaction, section: str):
+@bot.tree.command(name="list_staff_positions", description="(owner only) list all configured staff positions and their questions.")
+@app_commands.default_permissions(administrator=True)
+async def list_staff_positions(interaction: discord.Interaction):
     if not is_bot_owner(interaction.user):
         await interaction.response.send_message("only the owner can use this command.", ephemeral=True)
         return
 
-    if section == "embed":
-        await interaction.response.send_modal(StaffEmbedEditorModal())
-    elif section == "moderator":
-        await interaction.response.send_modal(ModeratorQuestionsEditorModal())
-    elif section == "resource":
-        await interaction.response.send_modal(ResourceQuestionsEditorModal())
+    await interaction.response.send_message(
+        embed=_build_staff_positions_manager_embed(),
+        view=StaffPositionsManagerView(),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="delete_staff_position", description="(owner only) remove a staff application position.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.autocomplete(position=_staff_position_autocomplete)
+async def delete_staff_position(interaction: discord.Interaction, position: str):
+    if not is_bot_owner(interaction.user):
+        await interaction.response.send_message("only the owner can use this command.", ephemeral=True)
+        return
+
+    config = load_staff_config()
+    positions = config.get("positions", [])
+    target = _get_staff_position(config, position)
+    if not target:
+        await interaction.response.send_message(f"staff position `{position}` not found.", ephemeral=True)
+        return
+    if len(positions) <= 1:
+        await interaction.response.send_message("cannot delete the last remaining staff position.", ephemeral=True)
+        return
+
+    config["positions"] = [p for p in positions if p["id"] != target["id"]]
+    save_staff_config(config)
+    await interaction.response.send_message(
+        f"deleted staff position **{target['name']}**.",
+        ephemeral=True,
+    )
 
 
 
@@ -3637,6 +5495,9 @@ class ServerGuideEmbedModal(discord.ui.Modal, title='Design Server Guide Embed')
     )
     
     async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can manage server guides."):
+            return
+
         guide_name = self.guide_name.value.strip()
         
         existing_guide = database.get_server_guide_by_name(guide_name)
@@ -3676,7 +5537,7 @@ class ServerGuideEmbedModal(discord.ui.Modal, title='Design Server Guide Embed')
                     ephemeral=True
                 )
 
-class ComponentResponseModal(discord.ui.Modal):
+class ComponentResponseModal(discord.ui.Modal, title='Configure Component Response'):
     """Modal for configuring what happens when a button/dropdown is clicked."""
     
     response_content = discord.ui.TextInput(
@@ -3714,6 +5575,9 @@ class ComponentResponseModal(discord.ui.Modal):
         self.component_id = component_id
     
     async def on_submit(self, interaction: discord.Interaction):
+        if await deny_non_owner(interaction, "only the bot owner can manage server guides."):
+            return
+
         color = self.response_embed_color.value.strip() if self.response_embed_color.value else None
         if color and not color.startswith('#'):
             color = f'#{color}'
@@ -3884,13 +5748,13 @@ class ServerGuideView(discord.ui.View):
         )
 
 @bot.tree.command(name="create-guide", description="Create or edit a server guide embed")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def create_guide(interaction: discord.Interaction):
     """Opens modal to create or edit a server guide."""
     await interaction.response.send_modal(ServerGuideEmbedModal())
 
 @bot.tree.command(name="add-guide-button", description="Add a button to a server guide")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def add_guide_button(
     interaction: discord.Interaction,
     guide_name: str,
@@ -3940,7 +5804,7 @@ async def add_guide_button(
         )
 
 @bot.tree.command(name="add-guide-dropdown", description="Add a dropdown option to a server guide")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def add_guide_dropdown(
     interaction: discord.Interaction,
     guide_name: str,
@@ -3980,7 +5844,7 @@ async def add_guide_dropdown(
         )
 
 @bot.tree.command(name="configure-component", description="Configure the response for a button or dropdown option")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def configure_component(
     interaction: discord.Interaction,
     guide_name: str,
@@ -4013,7 +5877,7 @@ async def configure_component(
     await interaction.response.send_modal(ComponentResponseModal(component['id']))
 
 @bot.tree.command(name="post-guide", description="Post a server guide to a channel")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def post_guide(
     interaction: discord.Interaction,
     guide_name: str,
@@ -4067,7 +5931,7 @@ async def post_guide(
         )
 
 @bot.tree.command(name="list-guides", description="List all server guides")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def list_guides(interaction: discord.Interaction):
     """List all server guides."""
     guides = database.get_all_server_guides()
@@ -4099,7 +5963,7 @@ async def list_guides(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="delete-guide", description="Delete a server guide")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def delete_guide(interaction: discord.Interaction, guide_name: str):
     """Delete a server guide and all its components."""
     guide = database.get_server_guide_by_name(guide_name)
@@ -4118,7 +5982,7 @@ async def delete_guide(interaction: discord.Interaction, guide_name: str):
     )
 
 @bot.tree.command(name="view-guide-components", description="View all components of a server guide")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def view_guide_components(interaction: discord.Interaction, guide_name: str):
     """View all buttons and dropdown options in a guide."""
     guide = database.get_server_guide_by_name(guide_name)
@@ -4180,7 +6044,7 @@ async def view_guide_components(interaction: discord.Interaction, guide_name: st
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="remove-guide-component", description="Remove a button or dropdown option from a guide")
-@app_commands.check(bot_admin_app_check)
+@app_commands.check(bot_owner_app_check)
 async def remove_guide_component(
     interaction: discord.Interaction,
     guide_name: str,

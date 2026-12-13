@@ -4,7 +4,7 @@ import time
 import os
 
 start_files = [
-    "./Bot1/main.py"
+    "./Bot3/bot.py"
 ]
 
 

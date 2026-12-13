@@ -119,6 +119,21 @@ def setup_database():
             )
         ''')
         cur.execute('''
+            CREATE TABLE IF NOT EXISTS ticket_panel_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                footer TEXT,
+                accent_color TEXT NOT NULL DEFAULT '#2b2d31',
+                image_url TEXT,
+                dropdown_placeholder TEXT NOT NULL DEFAULT 'select a ticket type',
+                show_categories INTEGER NOT NULL DEFAULT 1,
+                channel_id INTEGER,
+                message_id INTEGER,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        cur.execute('''
             CREATE TABLE IF NOT EXISTS ping_tracking (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -550,6 +565,101 @@ def get_modal_by_id(modal_id):
         conn.close()
 
 
+DEFAULT_TICKET_PANEL_CONFIG = {
+    'title': 'starbound support tickets',
+    'description': 'any questions, comments, or concerns? feel free to create a ticket and select the category you would like.',
+    'footer': None,
+    'accent_color': '#2b2d31',
+    'image_url': 'https://cdn.discordapp.com/attachments/1261026210301870271/1456461559856365748/blinkiesCafe-Gv.gif?ex=69587307&is=69572187&hm=c9c4e493251091bd9dd7a8730e9d7ac7e13cb9e41abf0c69927cfb3e691cf72b&',
+    'dropdown_placeholder': 'select a ticket type',
+    'show_categories': 1,
+    'channel_id': None,
+    'message_id': None,
+}
+
+
+def get_ticket_panel_config():
+    """Fetch the editable ticket panel container configuration with defaults."""
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute('SELECT * FROM ticket_panel_config WHERE id = 1')
+        row = cur.fetchone()
+        config = dict(DEFAULT_TICKET_PANEL_CONFIG)
+        if row:
+            for key in config:
+                if key in row.keys() and row[key] is not None:
+                    config[key] = row[key]
+                elif key in ('footer', 'image_url', 'channel_id', 'message_id') and key in row.keys():
+                    config[key] = row[key]
+        return config
+    finally:
+        conn.close()
+
+
+def save_ticket_panel_config(**kwargs):
+    """Persist updates to the ticket panel container configuration."""
+    allowed_fields = {
+        'title': 'title = ?',
+        'description': 'description = ?',
+        'footer': 'footer = ?',
+        'accent_color': 'accent_color = ?',
+        'image_url': 'image_url = ?',
+        'dropdown_placeholder': 'dropdown_placeholder = ?',
+        'show_categories': 'show_categories = ?',
+        'channel_id': 'channel_id = ?',
+        'message_id': 'message_id = ?',
+    }
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            '''INSERT OR IGNORE INTO ticket_panel_config
+               (id, title, description, footer, accent_color, image_url, dropdown_placeholder, show_categories, channel_id, message_id)
+               VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            (
+                DEFAULT_TICKET_PANEL_CONFIG['title'],
+                DEFAULT_TICKET_PANEL_CONFIG['description'],
+                DEFAULT_TICKET_PANEL_CONFIG['footer'],
+                DEFAULT_TICKET_PANEL_CONFIG['accent_color'],
+                DEFAULT_TICKET_PANEL_CONFIG['image_url'],
+                DEFAULT_TICKET_PANEL_CONFIG['dropdown_placeholder'],
+                DEFAULT_TICKET_PANEL_CONFIG['show_categories'],
+                DEFAULT_TICKET_PANEL_CONFIG['channel_id'],
+                DEFAULT_TICKET_PANEL_CONFIG['message_id'],
+            ),
+        )
+        updates = []
+        values = []
+        for field, value in kwargs.items():
+            if field in allowed_fields:
+                updates.append(allowed_fields[field])
+                values.append(int(bool(value)) if field == 'show_categories' else value)
+        if updates:
+            set_clause = ', '.join(updates) + ', updated_at = CURRENT_TIMESTAMP'
+            cur.execute('UPDATE ticket_panel_config SET ' + set_clause + ' WHERE id = 1', values)  # nosemgrep
+        conn.commit()
+    finally:
+        conn.close()
+    return get_ticket_panel_config()
+
+
+def reset_ticket_panel_config():
+    """Restore default panel text/style while preserving the live message location."""
+    current = get_ticket_panel_config()
+    return save_ticket_panel_config(
+        title=DEFAULT_TICKET_PANEL_CONFIG['title'],
+        description=DEFAULT_TICKET_PANEL_CONFIG['description'],
+        footer=DEFAULT_TICKET_PANEL_CONFIG['footer'],
+        accent_color=DEFAULT_TICKET_PANEL_CONFIG['accent_color'],
+        image_url=DEFAULT_TICKET_PANEL_CONFIG['image_url'],
+        dropdown_placeholder=DEFAULT_TICKET_PANEL_CONFIG['dropdown_placeholder'],
+        show_categories=DEFAULT_TICKET_PANEL_CONFIG['show_categories'],
+        channel_id=current.get('channel_id'),
+        message_id=current.get('message_id'),
+    )
+
+
 def add_ticket_type(name, description=None, emoji=None, ping_role_id=None):
     """Adds a new ticket type."""
     conn = get_db_connection()
@@ -578,6 +688,48 @@ def get_all_ticket_types():
         return ticket_types
     finally:
         conn.close()
+
+def get_ticket_type(ticket_type_id):
+    """Fetches a single ticket type by ID."""
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute('SELECT * FROM ticket_types WHERE id = ?', (ticket_type_id,))
+        return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def update_ticket_type(ticket_type_id, **kwargs):
+    """Updates an existing ticket type using whitelisted columns."""
+    allowed_fields = {
+        'name': 'name = ?',
+        'description': 'description = ?',
+        'emoji': 'emoji = ?',
+        'ping_role_id': 'ping_role_id = ?',
+    }
+    updates = []
+    values = []
+    for field, value in kwargs.items():
+        if field in allowed_fields:
+            updates.append(allowed_fields[field])
+            values.append(value)
+    if not updates:
+        return False
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        values.append(ticket_type_id)
+        cur.execute('UPDATE ticket_types SET ' + ', '.join(updates) + ' WHERE id = ?', values)  # nosemgrep
+        conn.commit()
+        return cur.rowcount > 0
+    except sqlite3.Error as e:
+        print(f"Database error updating ticket type: {e}")
+        return False
+    finally:
+        conn.close()
+
 
 def delete_ticket_type(ticket_type_id):
     """Deletes a ticket type by its ID."""
@@ -615,6 +767,17 @@ def get_ticket(ticket_id):
         cur.execute('SELECT * FROM tickets WHERE ticket_id = ?', (ticket_id,))
         ticket = cur.fetchone()
         return ticket
+    finally:
+        conn.close()
+
+
+def get_ticket_by_channel(channel_id):
+    """Fetches the most recent ticket associated with a Discord channel ID."""
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute('SELECT * FROM tickets WHERE channel_id = ? ORDER BY id DESC LIMIT 1', (channel_id,))
+        return cur.fetchone()
     finally:
         conn.close()
 

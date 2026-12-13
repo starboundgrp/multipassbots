@@ -8,7 +8,9 @@ error_logger.setup()
 import discord
 from discord import app_commands, ui
 import math, re
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
+import urllib.error
+import urllib.request
 from dotenv import load_dotenv
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -23,7 +25,23 @@ from search_usage_store import get_daily_search_count, record_search
 from star_points_store import add_points, get_points, refund_points, reserve_points, sync_all_points
 from bot_access import is_trusted_guild
 
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'), override=False)
+_BOT3_ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
+
+
+def _ensure_private_env_permissions(env_path: str) -> None:
+    """Restrict Bot3/.env to owner-only (0600) on local VMs when possible."""
+    try:
+        if os.path.isfile(env_path):
+            mode = os.stat(env_path).st_mode & 0o777
+            if (mode & 0o077) != 0:
+                os.chmod(env_path, 0o600)
+                logging.info("Tightened permissions on %s to 0600", env_path)
+    except OSError as error:
+        logging.warning("Could not verify or tighten permissions on %s: %s", env_path, error)
+
+
+_ensure_private_env_permissions(_BOT3_ENV_PATH)
+load_dotenv(dotenv_path=_BOT3_ENV_PATH, override=False)
 load_dotenv(override=False)
 
 try:
@@ -31,32 +49,128 @@ try:
     creds = get_secure_credentials('bot3', ['discord_token'])
     DISCORD_TOKEN = creds.get('discord_token')
 except Exception:
+    get_secure_credentials = None
     DISCORD_TOKEN = None
 
 if not DISCORD_TOKEN:
     DISCORD_TOKEN = os.getenv("DISCORD_TOKEN").strip() if os.getenv("DISCORD_TOKEN") else None
 
-GOOGLE_API_KEYS_STR = os.getenv("GOOGLE_API_KEYS")
-SEARCH_ENGINE_IDS_STR = os.getenv("SEARCH_ENGINE_IDS")
+def _parse_csv_env(name: str) -> list[str]:
+    """Parse a comma-separated environment variable into stripped non-empty strings."""
+    raw = (os.getenv(name) or "").strip("\"'")
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"Invalid control characters detected in {name}")
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _load_provider_keys(*env_names: str, secret_key: str | None = None) -> list[str]:
+    """Load one or more comma-separated API keys from env vars or /run/secrets."""
+    for env_name in env_names:
+        values = _parse_csv_env(env_name)
+        if values:
+            return values
+    if secret_key and get_secure_credentials is not None:
+        try:
+            loaded = get_secure_credentials("bot3", [secret_key]).get(secret_key)
+            if loaded:
+                return [item.strip() for item in str(loaded).strip("\"'").split(",") if item.strip()]
+        except Exception:
+            pass
+    return []
+
+
+GOOGLE_API_KEYS = _parse_csv_env("GOOGLE_API_KEYS")
+SEARCH_ENGINE_IDS = _parse_csv_env("SEARCH_ENGINE_IDS")
 BOT_OWNER_ID = int(os.getenv("BOT_OWNER_ID", "849354637861191742"))
 MODAL_UPSCALE_URL = (os.getenv("MODAL_UPSCALE_URL") or "").strip()
 MODAL_UPLOAD_URL = (os.getenv("MODAL_UPLOAD_URL") or "").strip().rstrip("/")
 MODAL_PROXY_TOKEN_ID = (os.getenv("MODAL_PROXY_TOKEN_ID") or "").strip()
 MODAL_PROXY_TOKEN_SECRET = (os.getenv("MODAL_PROXY_TOKEN_SECRET") or "").strip()
 
-if not all([DISCORD_TOKEN, GOOGLE_API_KEYS_STR, SEARCH_ENGINE_IDS_STR]):
-    print("FATAL: Missing one or more required environment variables (DISCORD_TOKEN, GOOGLE_API_KEYS, SEARCH_ENGINE_IDS).")
-    exit()
-
-GOOGLE_API_KEYS = [key.strip() for key in GOOGLE_API_KEYS_STR.strip('\"\'').split(',')]
-SEARCH_ENGINE_IDS = [id.strip() for id in SEARCH_ENGINE_IDS_STR.strip('\"\'').split(',')]
-
 api_key_cycler = cycle(GOOGLE_API_KEYS)
 search_id_cycler = cycle(SEARCH_ENGINE_IDS)
-FONT_GOOGLE_API_KEYS = [value.strip() for value in (os.getenv("FONT_GOOGLE_API_KEYS") or "").strip("\"'").split(',') if value.strip()]
-FONT_SEARCH_ENGINE_IDS = [value.strip() for value in (os.getenv("FONT_SEARCH_ENGINE_IDS") or "").strip("\"'").split(',') if value.strip()]
+FONT_GOOGLE_API_KEYS = _parse_csv_env("FONT_GOOGLE_API_KEYS")
+FONT_SEARCH_ENGINE_IDS = _parse_csv_env("FONT_SEARCH_ENGINE_IDS")
 font_api_key_cycler = cycle(FONT_GOOGLE_API_KEYS)
 font_search_id_cycler = cycle(FONT_SEARCH_ENGINE_IDS)
+
+# ==============================================================================
+# RESOURCE SEARCH PROVIDERS (SCP & AUDIO): EXA -> FIRECRAWL -> SERPER -> TAVILY -> SERP
+# ==============================================================================
+# Configure EXA_API_KEYS/EXA_API_KEY as primary, and optional fallback keys:
+# FIRECRAWL_API_KEYS/FIRECRAWL_API_KEY, SERPER_API_KEYS/SERPER_API_KEY,
+# TAVILY_API_KEYS/TAVILY_API_KEY, SERPAPI_API_KEYS/SERPAPI_API_KEY (or SERP_API_KEY).
+EXA_API_URL = (os.getenv("EXA_API_URL") or "https://api.exa.ai/search").strip()
+EXA_API_KEYS = _load_provider_keys("EXA_API_KEYS", "EXA_API_KEY", secret_key="exa_api_key")
+exa_api_key_cycler = cycle(EXA_API_KEYS)
+
+FIRECRAWL_API_URL = (os.getenv("FIRECRAWL_API_URL") or "https://api.firecrawl.dev/v2/search").strip()
+FIRECRAWL_API_KEYS = _load_provider_keys("FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY", secret_key="firecrawl_api_key")
+firecrawl_api_key_cycler = cycle(FIRECRAWL_API_KEYS)
+
+SERPER_API_URL = (os.getenv("SERPER_API_URL") or "https://google.serper.dev/search").strip()
+SERPER_API_KEYS = _load_provider_keys("SERPER_API_KEYS", "SERPER_API_KEY", secret_key="serper_api_key")
+serper_api_key_cycler = cycle(SERPER_API_KEYS)
+
+TAVILY_API_URL = (os.getenv("TAVILY_API_URL") or "https://api.tavily.com/search").strip()
+TAVILY_API_KEYS = _load_provider_keys("TAVILY_API_KEYS", "TAVILY_API_KEY", secret_key="tavily_api_key")
+tavily_api_key_cycler = cycle(TAVILY_API_KEYS)
+
+SERPAPI_API_URL = (os.getenv("SERPAPI_API_URL") or "https://serpapi.com/search.json").strip()
+SERPAPI_API_KEYS = _load_provider_keys(
+    "SERPAPI_API_KEYS", "SERPAPI_API_KEY", "SERP_API_KEYS", "SERP_API_KEY", secret_key="serpapi_api_key"
+)
+serpapi_api_key_cycler = cycle(SERPAPI_API_KEYS)
+
+_DEFAULT_SEARCH_PROVIDER_ORDER = ["exa", "firecrawl", "serper", "tavily", "serp", "google"]
+_PROVIDER_ALIASES = {"serpapi": "serp"}
+_SUPPORTED_PROVIDERS = {"exa", "firecrawl", "serper", "tavily", "serp", "google"}
+SEARCH_PROVIDER_ORDER = [
+    _PROVIDER_ALIASES.get(provider.lower(), provider.lower())
+    for provider in (_parse_csv_env("SEARCH_PROVIDER_ORDER") or _DEFAULT_SEARCH_PROVIDER_ORDER)
+    if _PROVIDER_ALIASES.get(provider.lower(), provider.lower()) in _SUPPORTED_PROVIDERS
+] or list(_DEFAULT_SEARCH_PROVIDER_ORDER)
+
+_ALL_SECRET_VALUES = tuple(
+    value
+    for value in (
+        DISCORD_TOKEN,
+        *EXA_API_KEYS,
+        *FIRECRAWL_API_KEYS,
+        *SERPER_API_KEYS,
+        *TAVILY_API_KEYS,
+        *SERPAPI_API_KEYS,
+        *GOOGLE_API_KEYS,
+        *FONT_GOOGLE_API_KEYS,
+    )
+    if value
+)
+
+
+def _redact_secrets(text: object) -> str:
+    """Mask configured API keys and query-string key parameters before logging."""
+    rendered = str(text or "")
+    for secret in _ALL_SECRET_VALUES:
+        rendered = rendered.replace(secret, "[REDACTED]")
+    rendered = re.sub(r"([?&](?:api_key|key)=)[^&\s]+", r"\1[REDACTED]", rendered, flags=re.IGNORECASE)
+    return rendered
+
+
+_has_google_search = bool(GOOGLE_API_KEYS and SEARCH_ENGINE_IDS)
+_has_any_search = any((
+    _has_google_search,
+    EXA_API_KEYS,
+    FIRECRAWL_API_KEYS,
+    SERPER_API_KEYS,
+    TAVILY_API_KEYS,
+    SERPAPI_API_KEYS,
+))
+if not DISCORD_TOKEN or not _has_any_search:
+    print(
+        "FATAL: Missing required environment variables "
+        "(DISCORD_TOKEN and at least one search provider key)."
+    )
+    exit()
 SEARCH_CHANNEL_IDS = {1455036452525183099, 1261026210301870271}
 UPSCALE_MAX_INPUT_BYTES = 100 * 1024 * 1024
 UPSCALE_STAR_POINT_COST = 15
@@ -121,6 +235,7 @@ RESOURCE_KEYWORDS = {
 }
 
 SCENEPACK_RESULT_DOMAINS = ("instagram.com", "youtube.com", "youtu.be")
+SCENEPACK_SEARCH_SCOPES = (("instagram.com",), ("youtube.com", "youtu.be"))
 FONT_RESULT_DOMAINS = (
     "dafont.com", "fontspace.com", "fonts.google.com", "fonts.adobe.com",
     "fontsquirrel.com", "fontshare.com", "fontesk.com", "befonts.com", "1001fonts.com",
@@ -298,12 +413,51 @@ def is_safe_result_url(value: str) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
-def is_scenepack_result_url(value: str) -> bool:
+def get_result_source(item: dict, link: str) -> str:
+    display_link = item.get("displayLink", "")
+    source = sanitize_text(display_link or urlparse(link).hostname or "unknown")[:100]
+    source_text = f"{display_link} {link}".lower()
+    if "youtube.com" in source_text or "youtu.be" in source_text:
+        return "youtube"
+    if "instagram.com" in source_text:
+        return "instagram"
+    if "tiktok.com" in source_text:
+        return "tiktok"
+    return source
+
+
+SCENEPACK_TERM_PATTERN = re.compile(r"\b(?:scenepacks?|scenes)\b", re.IGNORECASE)
+
+
+def is_scenepack_result_url(
+    value: str,
+    allowed_domains: tuple[str, ...] = SCENEPACK_RESULT_DOMAINS,
+) -> bool:
     """Return whether a scenepack result is hosted by an approved platform."""
     if not is_safe_result_url(value):
         return False
     hostname = (urlparse(value).hostname or "").lower()
-    return any(hostname == domain or hostname.endswith(f".{domain}") for domain in SCENEPACK_RESULT_DOMAINS)
+    return any(hostname == domain or hostname.endswith(f".{domain}") for domain in allowed_domains)
+
+
+def has_scenepack_keyword(item: dict) -> bool:
+    """Return whether a search result item contains 'scenepack' or 'scenes'."""
+    if not isinstance(item, dict):
+        return False
+    haystack = " ".join(
+        str(item.get(field) or "")
+        for field in ("title", "snippet", "link")
+    )
+    return bool(SCENEPACK_TERM_PATTERN.search(haystack))
+
+
+def filter_scenepack_results(results: list) -> list:
+    """Keep only approved scenepack hosts whose text or URL mentions 'scenepack' or 'scenes'."""
+    return [
+        item
+        for item in results
+        if is_scenepack_result_url(item.get("link", "")) and has_scenepack_keyword(item)
+    ]
 
 
 # Longer descriptions take priority over individual words. Unknown words and font
@@ -357,9 +511,9 @@ def translate_font_style(description: str) -> str:
     return " ".join(dict.fromkeys(translated.split()))
 
 
-def resolve_resource_search(query: str, resource_type: str | None = None) -> tuple[str, str]:
-    """Build the search query using the selected resource type."""
-    normalized_query = " ".join((query or "").split())[:200]
+def _extract_clean_query_and_type(query: str, resource_type: str | None = None) -> tuple[str, str]:
+    """Normalize the user query and determine the resolved resource type."""
+    normalized_query = " ".join((query or "").split())
     lowered_query = normalized_query.lower()
     resolved_type = resource_type if resource_type in RESOURCE_KEYWORDS else None
 
@@ -375,16 +529,300 @@ def resolve_resource_search(query: str, resource_type: str | None = None) -> tup
     cleaned_query = " ".join(lowered_query.split())
     if resolved_type == "font":
         cleaned_query = translate_font_style(cleaned_query)
+    return cleaned_query, resolved_type
+
+
+def _requested_scenepack_domains(query: str) -> tuple[str, ...]:
+    lowered_query = (query or "").lower()
+    return tuple(
+        domain for domain in SCENEPACK_RESULT_DOMAINS
+        if re.search(rf"\bsite:{re.escape(domain)}\b", lowered_query)
+    )
+
+
+def _site_clause(domains: tuple[str, ...]) -> str:
+    sites = " OR ".join(f"site:{domain}" for domain in domains)
+    return f"site:{domains[0]}" if len(domains) == 1 else f"({sites})"
+
+
+def resolve_resource_search(query: str, resource_type: str | None = None) -> tuple[str, str]:
+    """Build the search query using the selected resource type."""
+    cleaned_query, resolved_type = _extract_clean_query_and_type(query, resource_type)
     search_query = f"{cleaned_query} {RESOURCE_KEYWORDS[resolved_type]}".strip()
     if resolved_type == "scenepack":
-        search_query += " (site:instagram.com OR site:youtube.com OR site:youtu.be)"
+        domains = _requested_scenepack_domains(cleaned_query) or SCENEPACK_RESULT_DOMAINS
+        search_query += f" {_site_clause(domains)}"
     return search_query, resolved_type
 
 
-def search_resources(query: str, resource_type: str | None):
-    """
-    Searches for a resource type on the configured Google Programmable Search engines.
-    """
+def _request_search_json(
+    provider_label: str,
+    keys: list[str],
+    key_cycle,
+    build_request,
+) -> dict | None:
+    """Execute a search HTTP request, rotating through API keys with redacted error logging."""
+    if not keys:
+        return None
+    for _ in range(len(keys)):
+        current_key = next(key_cycle)
+        request = build_request(current_key)
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            print(f"{provider_label} HTTPError (status={e.code}): {_redact_secrets(e.reason)}")
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as e:
+            print(f"{provider_label} request failed: {_redact_secrets(e)}")
+        except Exception as e:
+            print(f"Unexpected {provider_label} error: {_redact_secrets(e)}")
+    print(f"All {provider_label} API keys failed.")
+    return None
+
+
+def _post_search_json(provider_label: str, url: str, payload: dict, key_header: str, keys: list[str], key_cycle, *, key_prefix: str = "") -> dict | None:
+    """POST a JSON search request, rotating through configured API keys on failure."""
+    body = json.dumps(payload).encode("utf-8")
+
+    def make_req(current_key: str) -> urllib.request.Request:
+        return urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                key_header: f"{key_prefix}{current_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "StarboundBot3/1.0",
+            },
+            method="POST",
+        )
+
+    return _request_search_json(provider_label, keys, key_cycle, make_req)
+
+
+def _normalize_search_items(raw_results: list, resolved_type: str, *, url_field: str = "link") -> list[dict]:
+    """Normalize provider search items into Bot3's standard result format and apply type filters."""
+    normalized = []
+    for entry in raw_results or ():
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get(url_field) or entry.get("url") or entry.get("link") or "").strip()
+        if not is_safe_result_url(url):
+            continue
+        highlights = entry.get("highlights")
+        snippet = ""
+        if isinstance(highlights, list) and highlights:
+            snippet = str(highlights[0] or "")
+        if not snippet:
+            snippet = str(
+                entry.get("snippet")
+                or entry.get("description")
+                or entry.get("content")
+                or entry.get("summary")
+                or entry.get("text")
+                or ""
+            )
+        normalized.append({
+            "title": str(entry.get("title") or "").strip(),
+            "link": url,
+            "displayLink": (urlparse(url).hostname or "").lower(),
+            "snippet": snippet.strip(),
+        })
+
+    if resolved_type == "scenepack":
+        return filter_scenepack_results(normalized)
+    if resolved_type == "font":
+        return filter_font_results(normalized)
+    return normalized
+
+
+def search_with_exa(query: str, resource_type: str | None):
+    """Search for scenepacks or edit audios using the Exa AI Search API."""
+    if not EXA_API_KEYS:
+        return None
+    cleaned_query, resolved_type = _extract_clean_query_and_type(query, resource_type)
+    if resolved_type not in {"scenepack", "audio"}:
+        return None
+
+    exa_query = f"{cleaned_query} scenepack".strip() if resolved_type == "scenepack" else f"{cleaned_query} edit audio".strip()
+    payload = {
+        "query": exa_query,
+        "type": "auto",
+        "numResults": 10,
+        "contents": {
+            "highlights": {"maxCharacters": 200},
+        },
+    }
+    if resolved_type == "scenepack":
+        payload["includeDomains"] = list(
+            _requested_scenepack_domains(query) or SCENEPACK_RESULT_DOMAINS
+        )
+
+    data = _post_search_json("Exa AI", EXA_API_URL, payload, "x-api-key", EXA_API_KEYS, exa_api_key_cycler)
+    if data is None:
+        return None
+    print("Exa AI search successful.")
+    return _normalize_search_items(data.get("results", []), resolved_type, url_field="url")
+
+
+def search_with_firecrawl(query: str, resource_type: str | None):
+    """Fallback search using Firecrawl v2 search API."""
+    if not FIRECRAWL_API_KEYS:
+        return None
+    search_query, resolved_type = resolve_resource_search(query, resource_type)
+    data = _post_search_json(
+        "Firecrawl",
+        FIRECRAWL_API_URL,
+        {"query": search_query, "limit": 10},
+        "Authorization",
+        FIRECRAWL_API_KEYS,
+        firecrawl_api_key_cycler,
+        key_prefix="Bearer ",
+    )
+    if data is None:
+        return None
+
+    raw_data = data.get("data")
+    if isinstance(raw_data, dict):
+        raw_items = raw_data.get("web") or []
+    elif isinstance(raw_data, list):
+        raw_items = raw_data
+    else:
+        raw_items = []
+    results = _normalize_search_items(raw_items, resolved_type, url_field="url")
+    if resolved_type == "font" and not results:
+        fallback_data = _post_search_json(
+            "Firecrawl",
+            FIRECRAWL_API_URL,
+            {"query": f"{query} font download", "limit": 10},
+            "Authorization",
+            FIRECRAWL_API_KEYS,
+            firecrawl_api_key_cycler,
+            key_prefix="Bearer ",
+        )
+        if fallback_data is not None:
+            fb_raw = fallback_data.get("data")
+            fb_items = fb_raw.get("web") if isinstance(fb_raw, dict) else (fb_raw if isinstance(fb_raw, list) else [])
+            results = _normalize_search_items(fb_items, resolved_type, url_field="url")
+    print("Firecrawl search successful.")
+    return results
+
+
+def search_with_serper(query: str, resource_type: str | None):
+    """Fallback search using Serper.dev (Google SERP JSON API)."""
+    if not SERPER_API_KEYS:
+        return None
+    search_query, resolved_type = resolve_resource_search(query, resource_type)
+    data = _post_search_json(
+        "Serper",
+        SERPER_API_URL,
+        {"q": search_query, "num": 10},
+        "X-API-KEY",
+        SERPER_API_KEYS,
+        serper_api_key_cycler,
+    )
+    if data is None:
+        return None
+
+    results = _normalize_search_items(data.get("organic", []), resolved_type, url_field="link")
+    if resolved_type == "font" and not results:
+        fallback_data = _post_search_json(
+            "Serper",
+            SERPER_API_URL,
+            {"q": f"{query} font download", "num": 10},
+            "X-API-KEY",
+            SERPER_API_KEYS,
+            serper_api_key_cycler,
+        )
+        if fallback_data is not None:
+            results = _normalize_search_items(fallback_data.get("organic", []), resolved_type, url_field="link")
+    print("Serper search successful.")
+    return results
+
+
+def search_with_tavily(query: str, resource_type: str | None):
+    """Fallback search using Tavily Search API."""
+    if not TAVILY_API_KEYS:
+        return None
+    cleaned_query, resolved_type = _extract_clean_query_and_type(query, resource_type)
+    if resolved_type == "scenepack":
+        tavily_query = f"{cleaned_query} scenepack".strip()
+        include_domains = list(
+            _requested_scenepack_domains(cleaned_query) or SCENEPACK_RESULT_DOMAINS
+        )
+    elif resolved_type == "font":
+        tavily_query = f"{cleaned_query} font download".strip()
+        include_domains = list(FONT_RESULT_DOMAINS)
+    else:
+        tavily_query = f"{cleaned_query} edit audio".strip()
+        include_domains = None
+
+    def make_req(current_key: str) -> urllib.request.Request:
+        payload = {
+            "api_key": current_key,
+            "query": tavily_query,
+            "max_results": 10,
+            "search_depth": "basic",
+        }
+        if include_domains:
+            payload["include_domains"] = include_domains
+        return urllib.request.Request(
+            TAVILY_API_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "StarboundBot3/1.0",
+            },
+            method="POST",
+        )
+
+    data = _request_search_json("Tavily", TAVILY_API_KEYS, tavily_api_key_cycler, make_req)
+    if data is None:
+        return None
+    print("Tavily search successful.")
+    return _normalize_search_items(data.get("results", []), resolved_type, url_field="url")
+
+
+def search_with_serpapi(query: str, resource_type: str | None):
+    """Fallback search using SerpApi (Google SERP JSON endpoint)."""
+    if not SERPAPI_API_KEYS:
+        return None
+    search_query, resolved_type = resolve_resource_search(query, resource_type)
+
+    def build_get(q_text: str):
+        def make_req(current_key: str) -> urllib.request.Request:
+            params = urlencode({
+                "engine": "google",
+                "q": q_text,
+                "num": 10,
+                "api_key": current_key,
+            })
+            return urllib.request.Request(
+                f"{SERPAPI_API_URL}?{params}",
+                headers={"User-Agent": "StarboundBot3/1.0"},
+                method="GET",
+            )
+        return make_req
+
+    data = _request_search_json("SerpApi", SERPAPI_API_KEYS, serpapi_api_key_cycler, build_get(search_query))
+    if data is None:
+        return None
+
+    results = _normalize_search_items(data.get("organic_results", []), resolved_type, url_field="link")
+    if resolved_type == "font" and not results:
+        fallback_data = _request_search_json(
+            "SerpApi",
+            SERPAPI_API_KEYS,
+            serpapi_api_key_cycler,
+            build_get(f"{query} font download"),
+        )
+        if fallback_data is not None:
+            results = _normalize_search_items(fallback_data.get("organic_results", []), resolved_type, url_field="link")
+    print("SerpApi search successful.")
+    return results
+
+
+def search_with_google(query: str, resource_type: str | None):
+    """Search for a resource type on the configured Google Programmable Search engines."""
     search_query, resolved_type = resolve_resource_search(query, resource_type)
 
     if resolved_type == "font":
@@ -392,6 +830,8 @@ def search_resources(query: str, resource_type: str | None):
             return None
         keys, key_cycle, engine_cycle = FONT_GOOGLE_API_KEYS, font_api_key_cycler, font_search_id_cycler
     else:
+        if not GOOGLE_API_KEYS or not SEARCH_ENGINE_IDS:
+            return None
         keys, key_cycle, engine_cycle = GOOGLE_API_KEYS, api_key_cycler, search_id_cycler
 
     for _ in range(len(keys)):
@@ -411,7 +851,7 @@ def search_resources(query: str, resource_type: str | None):
 
             results = res.get('items', [])
             if resolved_type == "scenepack":
-                results = [item for item in results if is_scenepack_result_url(item.get("link", ""))]
+                results = filter_scenepack_results(results)
             elif resolved_type == "font":
                 results = filter_font_results(results)
 
@@ -427,7 +867,7 @@ def search_resources(query: str, resource_type: str | None):
             print("Search successful.")
             return results
         except httplib2.HttpLib2Error as e:
-            print(f"A network error occurred: {e}")
+            print(f"A network error occurred: {_redact_secrets(e)}")
             continue # Try the next key
         except HttpError as e:
             try:
@@ -435,16 +875,88 @@ def search_resources(query: str, resource_type: str | None):
                 resp = getattr(e, 'resp', None)
                 status = getattr(resp, 'status', None)
                 ctype = resp.get('content-type') if resp and hasattr(resp, 'get') else None
-                print(f"HttpError (status={status}, content-type={ctype}): {content}")
+                print(f"HttpError (status={status}, content-type={ctype}): {_redact_secrets(content)}")
             except Exception:
-                print(f"HttpError: {e}")
+                print(f"HttpError: {_redact_secrets(e)}")
             continue
         except Exception as e:
-            print(f"An API error occurred with the current key/ID: {e}")
+            print(f"An API error occurred with the current key/ID: {_redact_secrets(e)}")
             continue
 
     print("All API keys/Search IDs failed.")
     return None
+
+
+def search_resources(query: str, resource_type: str | None):
+    """Search using configured providers (Exa -> Firecrawl -> Serper -> Tavily -> SerpApi -> Google)."""
+    _, resolved_type = _extract_clean_query_and_type(query, resource_type)
+    if resolved_type == "font":
+        font_handlers = (
+            search_with_google,
+            search_with_firecrawl,
+            search_with_serper,
+            search_with_tavily,
+            search_with_serpapi,
+        )
+        any_succeeded = False
+        for handler in font_handlers:
+            results = handler(query, resource_type)
+            if results is not None:
+                any_succeeded = True
+                if results:
+                    return results
+        return [] if any_succeeded else None
+
+    provider_handlers = {
+        "exa": search_with_exa,
+        "firecrawl": search_with_firecrawl,
+        "serper": search_with_serper,
+        "tavily": search_with_tavily,
+        "serp": search_with_serpapi,
+        "google": search_with_google,
+    }
+    if resolved_type == "scenepack":
+        combined_results = []
+        seen_links = set()
+        any_provider_succeeded = False
+        for domains in SCENEPACK_SEARCH_SCOPES:
+            scoped_query = f"{query} {_site_clause(domains)}"
+            for provider_name in SEARCH_PROVIDER_ORDER:
+                handler = provider_handlers.get(provider_name)
+                if handler is None:
+                    continue
+                results = handler(scoped_query, resource_type)
+                if results is None:
+                    continue
+                any_provider_succeeded = True
+                scoped_results = [
+                    item for item in results
+                    if is_scenepack_result_url(item.get("link", ""), domains)
+                    and has_scenepack_keyword(item)
+                ]
+                if not scoped_results:
+                    continue
+                for item in scoped_results:
+                    link = item.get("link", "")
+                    if link not in seen_links:
+                        seen_links.add(link)
+                        combined_results.append(item)
+                break
+        if combined_results:
+            return combined_results
+        return [] if any_provider_succeeded else None
+
+    any_provider_succeeded = False
+    for provider_name in SEARCH_PROVIDER_ORDER:
+        handler = provider_handlers.get(provider_name)
+        if handler is None:
+            continue
+        results = handler(query, resource_type)
+        if results is not None:
+            any_provider_succeeded = True
+            if results:
+                return results
+    return [] if any_provider_succeeded else None
 
 
 class PaginationView(ui.View):
@@ -485,15 +997,7 @@ class PaginationView(ui.View):
             link = item.get('link', '')
             if not is_safe_result_url(link):
                 link = ""
-            display_link = item.get('displayLink', '')
-            source = sanitize_text(display_link or urlparse(link).hostname or "unknown")[:100]
-            source_text = f"{display_link} {link}".lower()
-            if 'youtube.com' in source_text or 'youtu.be' in source_text:
-                source = "youtube"
-            elif 'instagram.com' in source_text:
-                source = "instagram"
-            elif 'tiktok.com' in source_text:
-                source = "tiktok"
+            source = get_result_source(item, link)
 
             if len(snippet) > 150:
                 snippet = snippet[:147] + "..."
@@ -514,10 +1018,7 @@ class PaginationView(ui.View):
             result_title = sanitize_text(item.get("title", "font match"))[:200] if self.resource_type == "font" else "\u200b"
             embed.add_field(name=result_title or "font match", value=field_value, inline=False)
 
-        if self.resource_type == "scenepack":
-            extractor_link = "**☆ [extract scp links here](https://starchives.cc/extractor)**"
-            embed.add_field(name="───── ⋆⋅☆⋅⋆ ─────", value=extractor_link, inline=False)
-        elif self.resource_type == "font":
+        if self.resource_type == "font":
             embed.description = "Font pages matching your search description. Check each font's license before using it."
         elif self.resource_type == "audio":
             embed.description = "Search matches, not audio recognition. Open a result to listen and check usage rights."
@@ -545,6 +1046,105 @@ class PaginationView(ui.View):
         await interaction.response.defer()
         self.current_page += 1
         await self.update_message()
+
+
+class SceneSearchView(ui.LayoutView):
+    def __init__(
+        self,
+        results: list,
+        query: str,
+        billing_note: str,
+        current_page: int = 1,
+        results_per_page: int = 3,
+    ):
+        super().__init__(timeout=180.0)
+        self.results = results
+        self.query = query
+        self.billing_note = billing_note
+        self.current_page = current_page
+        self.results_per_page = results_per_page
+        self.total_pages = math.ceil(len(results) / results_per_page)
+
+        start_index = (current_page - 1) * results_per_page
+        page_results = results[start_index:start_index + results_per_page]
+
+        results_container = ui.Container()
+        results_container.add_item(
+            ui.TextDisplay(f"★ **results for {sanitize_text(query)}**")
+        )
+        results_container.add_item(ui.Separator())
+
+        for index, item in enumerate(page_results):
+            link = item.get("link", "")
+            safe_link = link if is_safe_result_url(link) else None
+            hostname = (urlparse(link).hostname or "").lower()
+            is_instagram = hostname == "instagram.com" or hostname.endswith(".instagram.com")
+            raw_title = item.get("snippet", "") if is_instagram else item.get("title", "")
+            title = (
+                sanitize_text(raw_title).strip()[:200]
+                or sanitize_text(item.get("title", "")).strip()[:200]
+                or "untitled post"
+            )
+            source = get_result_source(item, safe_link or link)
+            post_button = ui.Button(
+                label="view post" if safe_link else "post unavailable",
+                style=discord.ButtonStyle.link if safe_link else discord.ButtonStyle.secondary,
+                url=safe_link,
+                disabled=not safe_link,
+            )
+            results_container.add_item(
+                ui.Section(
+                    ui.TextDisplay(f"**{title}**\n⤷ {source}"),
+                    accessory=post_button,
+                )
+            )
+            if index < len(page_results) - 1:
+                results_container.add_item(ui.Separator())
+
+        results_container.add_item(ui.Separator())
+        results_container.add_item(
+            ui.TextDisplay("-# [link extractor](https://starchives.cc/extractor)")
+        )
+
+        controls = ui.ActionRow()
+        previous_button = ui.Button(
+            label="previous",
+            style=discord.ButtonStyle.secondary,
+            custom_id="scene_search_previous",
+            disabled=current_page <= 1,
+        )
+        next_button = ui.Button(
+            label="next",
+            style=discord.ButtonStyle.secondary,
+            custom_id="scene_search_next",
+            disabled=current_page >= self.total_pages,
+        )
+        previous_button.callback = self.previous_page
+        next_button.callback = self.next_page
+        controls.add_item(previous_button)
+        controls.add_item(next_button)
+        results_container.add_item(controls)
+        self.add_item(results_container)
+
+        controls_container = ui.Container()
+        controls_container.add_item(ui.TextDisplay(f"-# {billing_note}"))
+        self.add_item(controls_container)
+
+    async def previous_page(self, interaction: discord.Interaction):
+        await self._show_page(interaction, self.current_page - 1)
+
+    async def next_page(self, interaction: discord.Interaction):
+        await self._show_page(interaction, self.current_page + 1)
+
+    async def _show_page(self, interaction: discord.Interaction, page: int):
+        view = SceneSearchView(
+            self.results,
+            self.query,
+            self.billing_note,
+            current_page=page,
+            results_per_page=self.results_per_page,
+        )
+        await interaction.response.edit_message(view=view)
 
 
 @client.tree.command(
@@ -1032,14 +1632,18 @@ async def starfind(
         )
         return
 
-    view = PaginationView(
-        interaction,
-        results,
-        query,
-        resolved_resource_type,
-        message_content=billing_note,
-    )
-    await view.update_message()
+    if resolved_resource_type == "scenepack":
+        view = SceneSearchView(results, query, billing_note)
+        await interaction.edit_original_response(content=None, embeds=[], view=view)
+    else:
+        view = PaginationView(
+            interaction,
+            results,
+            query,
+            resolved_resource_type,
+            message_content=billing_note,
+        )
+        await view.update_message()
 
 
 
@@ -1075,10 +1679,17 @@ async def fontfind(
     language: str | None = None,
     name: str | None = None,
 ):
-    if not FONT_GOOGLE_API_KEYS or not FONT_SEARCH_ENGINE_IDS:
+    has_font_provider = bool(
+        (FONT_GOOGLE_API_KEYS and FONT_SEARCH_ENGINE_IDS)
+        or FIRECRAWL_API_KEYS
+        or SERPER_API_KEYS
+        or TAVILY_API_KEYS
+        or SERPAPI_API_KEYS
+    )
+    if not has_font_provider:
         await interaction.response.send_message(
-            "font search needs FONT_GOOGLE_API_KEYS and FONT_SEARCH_ENGINE_IDS in Bot3's environment. "
-            "ask the bot owner to configure them and restart Bot3. you were not charged.",
+            "font search needs FONT_GOOGLE_API_KEYS + FONT_SEARCH_ENGINE_IDS or a fallback key (FIRECRAWL_API_KEY, SERPER_API_KEY, TAVILY_API_KEY, or SERPAPI_API_KEY) in Bot3's environment. "
+            "ask the bot owner to configure one and restart Bot3. you were not charged.",
             ephemeral=True,
         )
         return
