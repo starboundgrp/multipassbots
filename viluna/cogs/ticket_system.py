@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import random
 import re
 import string
@@ -14,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from .availability import get_service_status
+from .availability import AVAILABILITY_FILE, SERVICES, get_availability, get_service_status
 
 try:
     from ticket_utils import (
@@ -169,6 +170,29 @@ def _build_legacy_ticket_panel_embed(config: dict, ticket_types: list[dict]) -> 
     return embed
 
 
+def _effective_ticket_type_status(ticket_type: dict) -> str:
+    """Resolve the active status ('available', 'waitlist', or 'closed') for a ticket option."""
+    explicit = ticket_type.get("status")
+    if explicit in ("waitlist", "closed"):
+        return explicit
+    service_key = ticket_type.get("service_key") or ticket_type_slug(ticket_type.get("name"))
+    if service_key in SERVICES:
+        return get_service_status(service_key)
+    return explicit if explicit in ("available", "waitlist", "closed") else "available"
+
+
+def _sync_availability_file(service_key: str, status: str) -> None:
+    """Keep availability.json in sync when a built-in service's ticket status changes."""
+    if service_key not in SERVICES or status not in ("available", "waitlist", "closed"):
+        return
+    try:
+        statuses = get_availability()
+        statuses[service_key] = status
+        AVAILABILITY_FILE.write_text(json.dumps(statuses, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 class TicketTypeSelect(discord.ui.Select):
     """Dropdown for selecting a customizable ticket type."""
 
@@ -229,7 +253,7 @@ class TicketTypeSelect(discord.ui.Select):
             return
 
         service_key = ticket_type.get("service_key") or ticket_type_slug(ticket_type["name"])
-        availability = get_service_status(service_key)
+        availability = _effective_ticket_type_status(ticket_type)
         if availability == "waitlist":
             await interaction.response.send_message(
                 "this option is currently by waitlist! please use the `/waitlist` command to add yourself to the queue.",
@@ -322,7 +346,7 @@ async def refresh_live_ticket_panel(bot: commands.Bot) -> tuple[bool, str]:
     try:
         if COMPONENTS_V2_AVAILABLE:
             view = TicketPanelView(config=config, ticket_types=ticket_types)
-            await message.edit(embed=None, view=view)
+            await message.edit(view=view)
             bot.add_view(view)
         else:
             view = TicketTypeDropdown(ticket_types=ticket_types, placeholder=config.get("dropdown_placeholder"))
@@ -1140,6 +1164,14 @@ class TicketSystem(commands.Cog):
         description="short description shown in the panel and dropdown",
         emoji="optional emoji for the option",
         ping_role="optional role to ping when a ticket of this type opens",
+        status="availability status for this option",
+    )
+    @app_commands.choices(
+        status=[
+            app_commands.Choice(name="available", value="available"),
+            app_commands.Choice(name="waitlist (paused)", value="waitlist"),
+            app_commands.Choice(name="closed (unavailable)", value="closed"),
+        ]
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def addtickettype(
@@ -1149,12 +1181,14 @@ class TicketSystem(commands.Cog):
         description: Optional[str] = None,
         emoji: Optional[str] = None,
         ping_role: Optional[discord.Role] = None,
+        status: Optional[app_commands.Choice[str]] = None,
     ):
         row_id = store.add_ticket_type(
             name=name,
             description=description,
             emoji=emoji,
             ping_role_id=ping_role.id if ping_role else None,
+            status=status.value if status else "available",
         )
         if row_id is None:
             await interaction.response.send_message(
@@ -1173,9 +1207,17 @@ class TicketSystem(commands.Cog):
         description="new option description",
         emoji="new option emoji",
         ping_role="new role to ping when created",
+        status="availability status (available, waitlist, or closed)",
         clear_description="remove the option description",
         clear_emoji="remove the option emoji",
         clear_ping_role="remove the ping role",
+    )
+    @app_commands.choices(
+        status=[
+            app_commands.Choice(name="available", value="available"),
+            app_commands.Choice(name="waitlist (paused)", value="waitlist"),
+            app_commands.Choice(name="closed (unavailable)", value="closed"),
+        ]
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def edittickettype(
@@ -1186,6 +1228,7 @@ class TicketSystem(commands.Cog):
         description: Optional[str] = None,
         emoji: Optional[str] = None,
         ping_role: Optional[discord.Role] = None,
+        status: Optional[app_commands.Choice[str]] = None,
         clear_description: bool = False,
         clear_emoji: bool = False,
         clear_ping_role: bool = False,
@@ -1211,6 +1254,8 @@ class TicketSystem(commands.Cog):
             updates["ping_role_id"] = None
         elif ping_role is not None:
             updates["ping_role_id"] = ping_role.id
+        if status is not None:
+            updates["status"] = status.value
 
         if not updates:
             await interaction.response.send_message("no changes provided.", ephemeral=True)
@@ -1223,12 +1268,67 @@ class TicketSystem(commands.Cog):
             )
             return
 
+        if status is not None:
+            service_key = ticket_type.get("service_key") or ticket_type_slug(ticket_type["name"])
+            _sync_availability_file(service_key, status.value)
+
         refreshed, refresh_note = await refresh_live_ticket_panel(self.bot)
         suffix = f" ({refresh_note})" if refreshed else ""
         await interaction.response.send_message(
             f"updated ticket option `{updates.get('name', ticket_type['name'])}`!{suffix}",
             ephemeral=True,
         )
+
+    @app_commands.command(name="ticketstatus", description="set whether a dropdown ticket option is available, paused/waitlist, or closed.")
+    @app_commands.describe(
+        option="the ticket dropdown option to update",
+        status="available, waitlist (paused), or closed (unavailable)",
+    )
+    @app_commands.choices(
+        status=[
+            app_commands.Choice(name="available", value="available"),
+            app_commands.Choice(name="waitlist (paused)", value="waitlist"),
+            app_commands.Choice(name="closed (unavailable)", value="closed"),
+        ]
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    async def ticketstatus(
+        self,
+        interaction: discord.Interaction,
+        option: str,
+        status: app_commands.Choice[str],
+    ):
+        ticket_types = store.get_all_ticket_types()
+        ticket_type = next(
+            (tt for tt in ticket_types if tt["name"].lower() == option.strip().lower()),
+            None,
+        )
+        if not ticket_type:
+            await interaction.response.send_message(f"ticket option `{option}` not found.", ephemeral=True)
+            return
+
+        store.update_ticket_type(ticket_type["id"], status=status.value)
+        service_key = ticket_type.get("service_key") or ticket_type_slug(ticket_type["name"])
+        _sync_availability_file(service_key, status.value)
+        refreshed, refresh_note = await refresh_live_ticket_panel(self.bot)
+        suffix = f" ({refresh_note})" if refreshed else ""
+        await interaction.response.send_message(
+            f"`{ticket_type['name']}` is now **{status.value}**!{suffix}",
+            ephemeral=True,
+        )
+
+    @ticketstatus.autocomplete("option")
+    async def ticketstatus_option_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        query = current.lower().strip()
+        return [
+            app_commands.Choice(name=tt["name"], value=tt["name"])
+            for tt in store.get_all_ticket_types()
+            if not query or query in tt["name"].lower()
+        ][:25]
 
     @app_commands.command(name="listtickettypes", description="list all configured ticket options.")
     @app_commands.checks.has_permissions(administrator=True)
@@ -1241,7 +1341,9 @@ class TicketSystem(commands.Cog):
         embed = discord.Embed(title="viluna ticket options", color=0x330AAB)
         for tt in ticket_types:
             ping_role_text = f"<@&{tt['ping_role_id']}>" if tt.get("ping_role_id") else "none"
+            status_text = _effective_ticket_type_status(tt)
             value = (
+                f"status: **{status_text}**\n"
                 f"description: {tt.get('description') or 'none'}\n"
                 f"emoji: {tt.get('emoji') or 'none'}\n"
                 f"ping role: {ping_role_text}"

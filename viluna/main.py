@@ -103,20 +103,24 @@ async def on_ready():
                     print(f'failed to load cog {filename[:-3]}: {e}')
         bot._viluna_cogs_loaded = True
 
-    try:
-        guild_id = setting("DISCORD_GUILD_ID", "GUILD_ID")
-        if guild_id:
-            guild = discord.Object(id=int(guild_id))
-            bot.tree.copy_global_to(guild=guild)
-            synced = await bot.tree.sync(guild=guild)
-            print(f"synced {len(synced)} command(s) to guild {guild_id}")
-        else:
-            synced = await bot.tree.sync()
-            print(f"synced {len(synced)} global command(s); set DISCORD_GUILD_ID for immediate sync")
-        for cmd in synced:
-            print(f"  - {cmd.name} ({cmd.type})")
-    except Exception as e:
-        print(f"command sync failed: {type(e).__name__}: {e}")
+    if not getattr(bot, "_viluna_commands_synced", False):
+        try:
+            guild_id = setting("DISCORD_GUILD_ID", "GUILD_ID")
+            if guild_id:
+                guild = discord.Object(id=int(guild_id))
+                bot.tree.copy_global_to(guild=guild)
+                synced = await bot.tree.sync(guild=guild)
+                if bot.user is not None:
+                    await bot.http.bulk_upsert_global_commands(bot.user.id, [])
+                print(f"synced {len(synced)} command(s) to guild {guild_id}")
+            else:
+                synced = await bot.tree.sync()
+                print(f"synced {len(synced)} global command(s); set DISCORD_GUILD_ID for immediate sync")
+            for cmd in synced:
+                print(f"  - {cmd.name} ({cmd.type})")
+            bot._viluna_commands_synced = True
+        except Exception as e:
+            print(f"command sync failed: {type(e).__name__}: {e}")
 
 @bot.command(name="book")
 async def book(ctx):

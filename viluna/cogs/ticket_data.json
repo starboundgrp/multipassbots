@@ -1,0 +1,38 @@
+{
+  "next_type_id": 5,
+  "ticket_types": [
+    {
+      "id": 1,
+      "name": "carrd / strawpage",
+      "description": "order a carrd or strawpage.",
+      "emoji": null,
+      "ping_role_id": null,
+      "service_key": "carrd-strawpage"
+    },
+    {
+      "id": 2,
+      "name": "server layouts / design",
+      "description": "order a discord server layout or design.",
+      "emoji": null,
+      "ping_role_id": null,
+      "service_key": "server-layouts-design"
+    },
+    {
+      "id": 3,
+      "name": "custom bots",
+      "description": "order a custom discord bot.",
+      "emoji": null,
+      "ping_role_id": null,
+      "service_key": "custom-bots"
+    },
+    {
+      "id": 4,
+      "name": "gfx",
+      "description": "order photo or video graphics.",
+      "emoji": null,
+      "ping_role_id": null,
+      "service_key": "gfx"
+    }
+  ],
+  "tickets": []
+}

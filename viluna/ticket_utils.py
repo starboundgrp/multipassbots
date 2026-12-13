@@ -36,6 +36,8 @@ writing a review in ⁠┊reviews (007)
 paying with robux / decor / boosts / kofi (put "00?")
 using shop credits in replacement for favor (tbd)"""
 
+VALID_TICKET_STATUSES = ("available", "waitlist", "closed")
+
 DEFAULT_TICKET_TYPES = [
     {
         "id": 1,
@@ -44,6 +46,7 @@ DEFAULT_TICKET_TYPES = [
         "emoji": None,
         "ping_role_id": None,
         "service_key": "carrd-strawpage",
+        "status": "available",
     },
     {
         "id": 2,
@@ -52,6 +55,7 @@ DEFAULT_TICKET_TYPES = [
         "emoji": None,
         "ping_role_id": None,
         "service_key": "server-layouts-design",
+        "status": "available",
     },
     {
         "id": 3,
@@ -60,6 +64,7 @@ DEFAULT_TICKET_TYPES = [
         "emoji": None,
         "ping_role_id": None,
         "service_key": "custom-bots",
+        "status": "available",
     },
     {
         "id": 4,
@@ -68,6 +73,7 @@ DEFAULT_TICKET_TYPES = [
         "emoji": None,
         "ping_role_id": None,
         "service_key": "gfx",
+        "status": "available",
     },
 ]
 
@@ -434,6 +440,7 @@ class TicketStore:
         emoji: Optional[str] = None,
         ping_role_id: Optional[int] = None,
         service_key: Optional[str] = None,
+        status: str = "available",
     ) -> Optional[int]:
         cleaned_name = str(name or "").strip()
         if not cleaned_name:
@@ -442,6 +449,7 @@ class TicketStore:
         if any(str(tt.get("name", "")).lower() == cleaned_name.lower() for tt in data["ticket_types"]):
             return None
 
+        clean_status = status if status in VALID_TICKET_STATUSES else "available"
         row_id = data["next_type_id"]
         data["next_type_id"] += 1
         data["ticket_types"].append({
@@ -451,6 +459,7 @@ class TicketStore:
             "emoji": str(emoji).strip() if emoji and str(emoji).strip() else None,
             "ping_role_id": ping_role_id,
             "service_key": service_key or ticket_type_slug(cleaned_name),
+            "status": clean_status,
         })
         self._save_data(data)
         return row_id
@@ -475,6 +484,8 @@ class TicketStore:
         for field in ("description", "emoji", "ping_role_id", "service_key"):
             if field in kwargs:
                 target[field] = kwargs[field]
+        if "status" in kwargs and kwargs["status"] in VALID_TICKET_STATUSES:
+            target["status"] = kwargs["status"]
 
         self._save_data(data)
         return True
