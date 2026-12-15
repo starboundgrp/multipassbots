@@ -23,10 +23,12 @@ GEMINI_FREE_MODELS = (
     "gemini-2.0-flash",
 )
 OPENROUTER_FREE_VISION_MODELS = (
-    "google/gemma-3-27b-it:free",
-    "qwen/qwen2.5-vl-72b-instruct:free",
-    "meta-llama/llama-3.2-11b-vision-instruct:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
 )
+_OPENROUTER_MODELS_CACHE: dict[str, Any] = {"expires": 0.0, "models": []}
 
 
 def _truncate(value: Any, max_len: int, fallback: str = "") -> str:
@@ -149,6 +151,33 @@ def _identify_with_gemini(image_bytes: bytes, mime_type: str, prompt: str, gemin
     return None, last_error
 
 
+def _get_openrouter_free_vision_models() -> tuple[str, ...]:
+    """Fetch currently active :free vision models from OpenRouter, with fallback."""
+    import time
+    now = time.monotonic()
+    if _OPENROUTER_MODELS_CACHE["models"] and now < _OPENROUTER_MODELS_CACHE["expires"]:
+        return tuple(_OPENROUTER_MODELS_CACHE["models"])
+    try:
+        resp = requests.get("https://openrouter.ai/api/v1/models", timeout=10)
+        if resp.status_code == 200:
+            live = [
+                m["id"]
+                for m in resp.json().get("data", [])
+                if str(m.get("id", "")).endswith(":free")
+                and "image" in (m.get("architecture", {}).get("input_modalities") or [])
+            ]
+            if live:
+                # Prefer gemma / nemotron first when present
+                preferred = [m for m in live if "gemma" in m or "nemotron" in m]
+                ordered = preferred + [m for m in live if m not in preferred]
+                _OPENROUTER_MODELS_CACHE["models"] = ordered
+                _OPENROUTER_MODELS_CACHE["expires"] = now + 900.0
+                return tuple(ordered)
+    except Exception:
+        pass
+    return OPENROUTER_FREE_VISION_MODELS
+
+
 def identify_fonts_from_image(
     image_bytes: bytes,
     mime_type: str = "image/png",
@@ -177,7 +206,7 @@ def identify_fonts_from_image(
     if or_key:
         b64 = base64.b64encode(image_bytes).decode("ascii")
         data_url = f"data:{mime_type};base64,{b64}"
-        for model in OPENROUTER_FREE_VISION_MODELS:
+        for model in _get_openrouter_free_vision_models():
             try:
                 response = requests.post(
                     "https://openrouter.ai/api/v1/chat/completions",
