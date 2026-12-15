@@ -289,6 +289,8 @@ def sanitize_text(text: str) -> str:
 
 # Community features and resource tools share one Discord connection and token.
 import community
+from font_finder import handle_findfont_message
+from playlist_maker import register_playlist_commands, register_playlist_views
 client = community.bot
 
 # Keep Bot3's existing handlers for commands that both bots provided.
@@ -299,6 +301,12 @@ for command_name in ("starpoints", "viewbalance", "sync-star-points", "grant-rol
 @client.listen("on_ready")
 async def sync_resource_points():
     await asyncio.to_thread(sync_all_points, STAR_POINTS_PATH)
+    register_playlist_views(client)
+
+
+@client.listen("on_message")
+async def on_findfont_message(message: discord.Message):
+    await handle_findfont_message(message, font_search_fn=search_resources)
 
 
 def is_star_admin(interaction: discord.Interaction) -> bool:
@@ -310,6 +318,9 @@ def is_star_admin(interaction: discord.Interaction) -> bool:
             or getattr(interaction.user.guild_permissions, "administrator", False)
         )
     )
+
+
+register_playlist_commands(client, is_star_admin, owner_id=BOT_OWNER_ID)
 
 
 @client.tree.command(name="starpoints", description="check your shared star points balance")
@@ -969,15 +980,20 @@ class PaginationView(ui.View):
         results_per_page: int = 3,
         message_content: str | None = None,
     ):
-        super().__init__(timeout=180.0)
+        super().__init__(timeout=900.0)
         self.interaction = interaction
         self.results = results
         self.query = query
         self.resource_type = resource_type
         self.message_content = message_content
         self.results_per_page = results_per_page
-        self.total_pages = math.ceil(len(self.results) / self.results_per_page)
+        self.total_pages = max(1, math.ceil(len(self.results) / self.results_per_page))
         self.current_page = 1
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.prev_button.disabled = self.current_page <= 1
+        self.next_button.disabled = self.current_page >= self.total_pages
 
     async def create_embed(self) -> discord.Embed:
         """Creates an embed for the current page of results."""
@@ -1028,6 +1044,7 @@ class PaginationView(ui.View):
 
     async def update_message(self):
         """Updates the original message with the new embed and button states."""
+        self._sync_buttons()
         embed = await self.create_embed()
         await self.interaction.edit_original_response(
             content=self.message_content,
@@ -1038,13 +1055,13 @@ class PaginationView(ui.View):
     @ui.button(label="previous", style=discord.ButtonStyle.secondary)
     async def prev_button(self, interaction: discord.Interaction, button: ui.Button):
         await interaction.response.defer()
-        self.current_page -= 1
+        self.current_page = max(1, self.current_page - 1)
         await self.update_message()
 
     @ui.button(label="next", style=discord.ButtonStyle.secondary)
     async def next_button(self, interaction: discord.Interaction, button: ui.Button):
         await interaction.response.defer()
-        self.current_page += 1
+        self.current_page = min(self.total_pages, self.current_page + 1)
         await self.update_message()
 
 
@@ -1057,13 +1074,14 @@ class SceneSearchView(ui.LayoutView):
         current_page: int = 1,
         results_per_page: int = 3,
     ):
-        super().__init__(timeout=180.0)
+        super().__init__(timeout=900.0)
         self.results = results
         self.query = query
         self.billing_note = billing_note
-        self.current_page = current_page
         self.results_per_page = results_per_page
-        self.total_pages = math.ceil(len(results) / results_per_page)
+        self.total_pages = max(1, math.ceil(len(results) / results_per_page))
+        self.current_page = max(1, min(current_page, self.total_pages))
+        current_page = self.current_page
 
         start_index = (current_page - 1) * results_per_page
         page_results = results[start_index:start_index + results_per_page]
@@ -1127,7 +1145,9 @@ class SceneSearchView(ui.LayoutView):
         self.add_item(results_container)
 
         controls_container = ui.Container()
-        controls_container.add_item(ui.TextDisplay(f"-# {billing_note}"))
+        controls_container.add_item(
+            ui.TextDisplay(f"-# page {self.current_page}/{self.total_pages} • {billing_note}")
+        )
         self.add_item(controls_container)
 
     async def previous_page(self, interaction: discord.Interaction):
@@ -1137,14 +1157,27 @@ class SceneSearchView(ui.LayoutView):
         await self._show_page(interaction, self.current_page + 1)
 
     async def _show_page(self, interaction: discord.Interaction, page: int):
+        target_page = max(1, min(page, self.total_pages))
         view = SceneSearchView(
             self.results,
             self.query,
             self.billing_note,
-            current_page=page,
+            current_page=target_page,
             results_per_page=self.results_per_page,
         )
         await interaction.response.edit_message(view=view)
+        self.stop()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item):
+        logging.exception("SceneSearchView interaction error on %s", getattr(item, "custom_id", item))
+        message = "could not update search page. please try running `/starfind` again."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            pass
 
 
 @client.tree.command(

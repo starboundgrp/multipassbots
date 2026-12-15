@@ -1,0 +1,31 @@
+{
+  "panels": {
+    "testing": {
+      "id": "testing",
+      "title": "playlist",
+      "description": "pick an option below to view details.",
+      "footer": null,
+      "accent_color": "#2b2d31",
+      "image_url": null,
+      "dropdown_placeholder": "choose an option\u2026",
+      "show_options": true,
+      "channel_id": 1261026210301870271,
+      "message_id": 1582183917837090929,
+      "options": [
+        {
+          "id": "test1",
+          "label": "test1",
+          "description": null,
+          "category": "edit",
+          "emoji": null,
+          "response_title": "test1",
+          "response_body": "hi",
+          "response_color": "#2b2d31",
+          "response_image_url": null,
+          "button_label": "open playlist",
+          "button_url": "https://starchives.cc/browserfx"
+        }
+      ]
+    }
+  }
+}
