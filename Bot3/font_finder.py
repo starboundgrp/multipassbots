@@ -9,6 +9,7 @@ from datetime import date
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import time
 from typing import Any, Callable, Optional
@@ -25,8 +26,8 @@ USER_COOLDOWN_SECONDS = 20.0
 USER_DAILY_LIMIT = 10
 GLOBAL_PER_MINUTE_LIMIT = 15
 GEMINI_FREE_MODELS = (
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
 )
 OPENROUTER_FREE_VISION_MODELS = (
     "google/gemma-4-31b-it:free",
@@ -184,6 +185,21 @@ def _get_openrouter_free_vision_models() -> tuple[str, ...]:
     return OPENROUTER_FREE_VISION_MODELS
 
 
+def _read_env_fallback(key_name: str) -> str:
+    env_path = Path(__file__).resolve().parent / ".env"
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            if k.strip() == key_name:
+                return v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
 def identify_fonts_from_image(
     image_bytes: bytes,
     mime_type: str = "image/png",
@@ -193,8 +209,12 @@ def identify_fonts_from_image(
 ) -> dict:
     """Identify possible font matches using free Gemini API or free OpenRouter vision models."""
     prompt = _build_font_prompt(hint)
-    gemini_key = (gemini_api_key or os.getenv("GEMINI_API_KEY", "")).strip().strip('"').strip("'")
-    or_key = (api_key or os.getenv("OR_API_KEY", "")).strip().strip('"').strip("'")
+    gemini_key = (
+        gemini_api_key or os.getenv("GEMINI_API_KEY", "") or _read_env_fallback("GEMINI_API_KEY")
+    ).strip().strip('"').strip("'")
+    or_key = (
+        api_key or os.getenv("OR_API_KEY", "") or _read_env_fallback("OR_API_KEY")
+    ).strip().strip('"').strip("'")
 
     if not gemini_key and not or_key:
         raise RuntimeError(
