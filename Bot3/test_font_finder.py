@@ -57,6 +57,25 @@ class FontFinderTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_rate_limiter_cooldown_daily_and_global(self):
+        from datetime import date
+        limiter = font_finder.FontRateLimiter(cooldown_seconds=20.0, daily_limit=2, global_per_minute=3)
+        today = date(2026, 12, 14)
+
+        self.assertIsNone(limiter.check_and_record(1, now=100.0, today=today))
+        # Cooldown blocks immediate retry
+        self.assertIsNotNone(limiter.check_and_record(1, now=105.0, today=today))
+        # Allowed after cooldown
+        self.assertIsNone(limiter.check_and_record(1, now=125.0, today=today))
+        # Daily limit blocks 3rd call even after cooldown
+        self.assertIsNotNone(limiter.check_and_record(1, now=150.0, today=today))
+        # Different user hits global limit (3 calls in <60s)
+        self.assertIsNone(limiter.check_and_record(2, now=151.0, today=today))
+        self.assertIsNotNone(limiter.check_and_record(3, now=152.0, today=today))
+        # Owner bypasses cooldown/daily
+        self.assertIsNone(limiter.check_and_record(99, is_owner=True, now=220.0, today=today))
+        self.assertIsNone(limiter.check_and_record(99, is_owner=True, now=221.0, today=today))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
+from datetime import date
 import json
 import logging
 import os
 import re
+import time
 from typing import Any, Callable, Optional
 from urllib.parse import quote_plus
 
@@ -18,6 +21,9 @@ import requests
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+USER_COOLDOWN_SECONDS = 20.0
+USER_DAILY_LIMIT = 10
+GLOBAL_PER_MINUTE_LIMIT = 15
 GEMINI_FREE_MODELS = (
     "gemini-2.5-flash",
     "gemini-2.0-flash",
@@ -231,6 +237,14 @@ def identify_fonts_from_image(
                     timeout=30,
                 )
                 if response.status_code != 200:
+                    body_lower = response.text.lower()
+                    if response.status_code == 404 and ("data policy" in body_lower or "guardrail" in body_lower):
+                        last_error = (
+                            "openrouter's privacy/data policy is blocking `:free` models — "
+                            "enable free endpoints at https://openrouter.ai/settings/privacy "
+                            "(or add a free `GEMINI_API_KEY` to `Bot3/.env`)"
+                        )
+                        break
                     last_error = f"{model}: HTTP {response.status_code}"
                     continue
                 payload = response.json()
@@ -322,6 +336,60 @@ async def _find_image_attachment(message: discord.Message) -> Optional[discord.A
     return None
 
 
+class FontRateLimiter:
+    """In-memory per-user cooldown, daily quota, and global per-minute API rate limit."""
+
+    def __init__(
+        self,
+        cooldown_seconds: float = USER_COOLDOWN_SECONDS,
+        daily_limit: int = USER_DAILY_LIMIT,
+        global_per_minute: int = GLOBAL_PER_MINUTE_LIMIT,
+    ):
+        self.cooldown_seconds = cooldown_seconds
+        self.daily_limit = daily_limit
+        self.global_per_minute = global_per_minute
+        self._last_user_call: dict[int, float] = {}
+        self._user_daily: dict[int, tuple[date, int]] = {}
+        self._global_calls: deque[float] = deque()
+
+    def check_and_record(
+        self,
+        user_id: int,
+        is_owner: bool = False,
+        now: Optional[float] = None,
+        today: Optional[date] = None,
+    ) -> Optional[str]:
+        now = time.monotonic() if now is None else now
+        today = date.today() if today is None else today
+
+        while self._global_calls and now - self._global_calls[0] >= 60.0:
+            self._global_calls.popleft()
+
+        if len(self._global_calls) >= self.global_per_minute:
+            wait_s = max(1, int(60.0 - (now - self._global_calls[0])))
+            return f"font finder is busy right now — please wait **{wait_s}s** and try again."
+
+        if not is_owner:
+            last_call = self._last_user_call.get(user_id)
+            if last_call is not None and now - last_call < self.cooldown_seconds:
+                wait_s = max(1, int(self.cooldown_seconds - (now - last_call)))
+                return f"please wait **{wait_s}s** before using `?findfont` again."
+
+            recorded_day, count = self._user_daily.get(user_id, (today, 0))
+            if recorded_day != today:
+                count = 0
+            if count >= self.daily_limit:
+                return f"you've reached today's limit of **{self.daily_limit}** `?findfont` searches. try again tomorrow!"
+            self._user_daily[user_id] = (today, count + 1)
+            self._last_user_call[user_id] = now
+
+        self._global_calls.append(now)
+        return None
+
+
+rate_limiter = FontRateLimiter()
+
+
 async def handle_findfont_message(
     message: discord.Message,
     font_search_fn: Optional[Callable[[str, str], Optional[list]]] = None,
@@ -344,6 +412,15 @@ async def handle_findfont_message(
 
     if attachment.size and attachment.size > MAX_IMAGE_BYTES:
         await message.reply("that image is too large (max 10 MB).", mention_author=False)
+        return True
+
+    owner_id = int(os.getenv("BOT_OWNER_ID", "849354637861191742") or 0)
+    limit_error = rate_limiter.check_and_record(
+        message.author.id,
+        is_owner=(message.author.id == owner_id),
+    )
+    if limit_error:
+        await message.reply(limit_error, mention_author=False)
         return True
 
     status_msg = await message.reply("analyzing image for font matches…", mention_author=False)
