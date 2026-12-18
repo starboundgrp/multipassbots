@@ -1878,12 +1878,26 @@ async def on_message(message):
             except (discord.errors.Forbidden, discord.errors.NotFound):
                 pass
 
-    if message.channel.id == 1382043846141022248:
+    if message.channel.id == 1382043846141022248 and not message.author.bot:
         if len(message.content.split()) >= 5:
             role = message.guild.get_role(1455371906239823922)
             if role:
-                await message.author.add_roles(role)
-                await message.channel.send(f"{message.author.mention} thanks for the intro! enjoy the extra channels  ")
+                try:
+                    await message.author.add_roles(role)
+                    await message.channel.send(f"{message.author.mention} thanks for the intro! enjoy the extra channels  ")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+        if len((message.content or "").strip()) > 20:
+            char_role = message.guild.get_role(1382050141531410483)
+            if char_role and char_role not in getattr(message.author, "roles", ()):
+                try:
+                    await message.author.add_roles(
+                        char_role,
+                        reason="Posted more than 20 characters in 1382043846141022248",
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
 
     if message.channel.id == MOOTS_CHANNEL_ID:
         if not message.author.bot and database.claim_moots_ping(
@@ -2800,8 +2814,42 @@ async def my_tickets(interaction: discord.Interaction):
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
+def _resolve_sticky_embed_color(embed_color: Optional[str]) -> Optional[int]:
+    """Resolve optional sticky embed color (named or hex), returning None for no color."""
+    if not embed_color:
+        return None
+    cleaned = embed_color.strip().lower()
+    if cleaned in ("none", "default", "clear"):
+        return None
+    color_map = {
+        "red": 0xFF0000,
+        "green": 0x00FF00,
+        "blue": 0x0000FF,
+        "yellow": 0xFFFF00,
+        "purple": 0x800080,
+        "orange": 0xFFA500,
+        "dark_gray": 0x546E7A,
+        "light_gray": 0x979C9F,
+    }
+    if cleaned in color_map:
+        return color_map[cleaned]
+    return parse_hex_color(cleaned)
+
+
+def _build_sticky_embed_dict(
+    title: Optional[str],
+    description: Optional[str],
+    embed_color: Optional[str] = None,
+) -> dict:
+    embed_dict: dict = {"title": title, "description": description}
+    resolved_color = _resolve_sticky_embed_color(embed_color)
+    if resolved_color is not None:
+        embed_dict["color"] = resolved_color
+    return embed_dict
+
+
 @bot.tree.command(name="create-sticky", description="Create a sticky message for a channel")
-async def create_sticky(interaction: discord.Interaction, channel: discord.TextChannel, interval: int, delete_delay: int = 0, message: Optional[str] = None, embed_title: Optional[str] = None, embed_description: Optional[str] = None, embed_color: str = "blue", post_now: bool = True):
+async def create_sticky(interaction: discord.Interaction, channel: discord.TextChannel, interval: int, delete_delay: int = 0, message: Optional[str] = None, embed_title: Optional[str] = None, embed_description: Optional[str] = None, embed_color: Optional[str] = None, post_now: bool = True):
     if not has_bot_admin_access(interaction.user):
         await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
         return
@@ -2824,8 +2872,7 @@ async def create_sticky(interaction: discord.Interaction, channel: discord.TextC
         embed_json = None
         embed_obj = None
         if embed_title or embed_description:
-            color_map = {"red": 0xff0000, "green": 0x00ff00, "blue": 0x0000ff, "yellow": 0xffff00, "purple": 0x800080, "orange": 0xffa500}
-            embed_dict = {"title": embed_title, "description": embed_description, "color": color_map.get(embed_color.lower(), 0x0000ff)}
+            embed_dict = _build_sticky_embed_dict(embed_title, embed_description, embed_color)
             embed_json = json.dumps(embed_dict)
             embed_obj = discord.Embed.from_dict(embed_dict)
             print(f"[CREATE-STICKY] Embed created")
@@ -2852,7 +2899,7 @@ async def create_sticky(interaction: discord.Interaction, channel: discord.TextC
         await interaction.followup.send(f"Error: {e}", ephemeral=True)
 
 @bot.tree.command(name="edit-sticky", description="Edit an existing sticky message for a channel")
-async def edit_sticky(interaction: discord.Interaction, channel: discord.TextChannel, interval: Optional[int] = None, delete_delay: Optional[int] = None, message: Optional[str] = None, embed_title: Optional[str] = None, embed_description: Optional[str] = None, embed_color: str = "blue", post_now: bool = True):
+async def edit_sticky(interaction: discord.Interaction, channel: discord.TextChannel, interval: Optional[int] = None, delete_delay: Optional[int] = None, message: Optional[str] = None, embed_title: Optional[str] = None, embed_description: Optional[str] = None, embed_color: Optional[str] = None, post_now: bool = True):
     if not has_bot_admin_access(interaction.user):
         await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
         return
@@ -2880,11 +2927,22 @@ async def edit_sticky(interaction: discord.Interaction, channel: discord.TextCha
         embed_obj = None
 
         if embed_title or embed_description:
-            color_map = {"red": 0xff0000, "green": 0x00ff00, "blue": 0x0000ff, "yellow": 0xffff00, "purple": 0x800080, "orange": 0xffa500}
-            embed_dict = {"title": embed_title, "description": embed_description, "color": color_map.get(embed_color.lower(), 0x0000ff)}
+            embed_dict = _build_sticky_embed_dict(embed_title, embed_description, embed_color)
             embed_json = json.dumps(embed_dict)
             embed_obj = discord.Embed.from_dict(embed_dict)
             print(f"[EDIT-STICKY] Embed updated")
+        elif embed_color is not None and embed_json:
+            try:
+                existing_embed = json.loads(embed_json)
+                resolved_color = _resolve_sticky_embed_color(embed_color)
+                if resolved_color is None:
+                    existing_embed.pop("color", None)
+                else:
+                    existing_embed["color"] = resolved_color
+                embed_json = json.dumps(existing_embed)
+                embed_obj = discord.Embed.from_dict(existing_embed)
+            except Exception:
+                pass
         elif not embed_title and not embed_description and embed_json:
             # Keep existing embed if no new embed params provided
             try:
