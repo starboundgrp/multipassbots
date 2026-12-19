@@ -291,6 +291,8 @@ def sanitize_text(text: str) -> str:
 import community
 from font_finder import handle_findfont_message
 from playlist_maker import register_playlist_commands, register_playlist_views
+from utility_commands import register_utility_commands
+from watermark_maker import register_watermark_commands
 client = community.bot
 
 # Keep Bot3's existing handlers for commands that both bots provided.
@@ -321,6 +323,8 @@ def is_star_admin(interaction: discord.Interaction) -> bool:
 
 
 register_playlist_commands(client, is_star_admin, owner_id=BOT_OWNER_ID)
+register_utility_commands(client)
+register_watermark_commands(client)
 
 
 @client.tree.command(name="starpoints", description="check your shared star points balance")
