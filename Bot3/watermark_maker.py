@@ -1,4 +1,9 @@
-"""Animated watermark maker (/watermark) for Bot3 using Pillow + FFmpeg."""
+"""Animated watermark maker (/watermark) for Bot3 using Pillow + FFmpeg.
+
+Implements all 16 Starchives Studio per-letter motion styles with staggered
+delays, ease-out follow-through wobble, pseudo-3D depth / Y-axis flip, and
+continuous gentle sine drift after landing.
+"""
 
 from __future__ import annotations
 
@@ -26,6 +31,7 @@ ALLOWED_FONT_EXTENSIONS = (".ttf", ".otf")
 WIDTH = 960
 HEIGHT = 540
 FPS = 30
+FOV = 620.0
 
 BUILTIN_FONTS = {
     "sans": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -35,12 +41,21 @@ BUILTIN_FONTS = {
 
 MOTION_PRESETS = {
     "arc": "Arc motion",
-    "float": "Float",
-    "fade": "Fade in / out",
-    "pulse": "Zoom pulse",
-    "slide": "Slide",
-    "bounce": "Soft bounce",
-    "wave": "Gentle wave",
+    "wave": "Wave motion",
+    "depth": "Depth motion",
+    "spiral": "Spiral motion",
+    "bounce_scale": "Bounce and scale",
+    "flip": "Flip motion",
+    "jitter": "Jitter motion",
+    "swing": "Swing motion",
+    "split_slide": "Split slide",
+    "twist": "Twist motion",
+    "zoom": "Zoom motion",
+    "drop": "Drop motion",
+    "fan": "Fan motion",
+    "staggered_rise": "Staggered rise",
+    "fold": "Fold motion",
+    "scatter_gather": "Scatter and gather",
 }
 
 GLOW_LEVELS = ("soft", "strong", "none")
@@ -65,9 +80,9 @@ TEMPLATES = {
         "letter_spacing": 6,
         "bg_mode": "mp4_black",
     },
-    "clean_fade": {
-        "label": "Clean Fade (Serif)",
-        "motion": "fade",
+    "clean_wave": {
+        "label": "Clean Wave (Serif)",
+        "motion": "wave",
         "glow": "none",
         "text_color": "#f4f4f5",
         "glow_color": "#ffffff",
@@ -76,25 +91,25 @@ TEMPLATES = {
         "letter_spacing": 4,
         "bg_mode": "mp4_black",
     },
-    "neon_pulse": {
-        "label": "Neon Pulse (Strong glow)",
-        "motion": "pulse",
+    "neon_spiral": {
+        "label": "Neon Spiral (Strong glow)",
+        "motion": "spiral",
         "glow": "strong",
         "text_color": "#ffffff",
         "glow_color": "#a855f7",
         "font_style": "sans",
-        "font_size": 78,
-        "letter_spacing": 8,
+        "font_size": 76,
+        "letter_spacing": 7,
         "bg_mode": "mp4_black",
     },
-    "minimal_float": {
-        "label": "Minimal Float (Mono)",
-        "motion": "float",
+    "shutter_fold": {
+        "label": "Shutter Fold (Mono)",
+        "motion": "fold",
         "glow": "soft",
         "text_color": "#e5e7eb",
         "glow_color": "#e5e7eb",
         "font_style": "mono",
-        "font_size": 64,
+        "font_size": 66,
         "letter_spacing": 5,
         "bg_mode": "mp4_black",
     },
@@ -143,6 +158,16 @@ class WatermarkConfig:
     custom_font_name: Optional[str] = None
 
 
+@dataclass
+class _GlyphSpec:
+    char: str
+    sprite: Image.Image
+    rest_x: float  # center x on canvas
+    rest_y: float  # center y on canvas
+    index: int
+    total: int
+
+
 def _load_font(config: WatermarkConfig, font_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     size = max(16, min(int(font_size), 220))
     if config.custom_font_bytes:
@@ -159,165 +184,311 @@ def _load_font(config: WatermarkConfig, font_size: int) -> ImageFont.FreeTypeFon
     return ImageFont.load_default()
 
 
-def _measure_tracked_text(draw: ImageDraw.ImageDraw, text: str, font, tracking: int) -> tuple[int, int]:
-    if not text:
-        return (0, 0)
-    total_w = 0
-    max_h = 0
-    for idx, ch in enumerate(text):
-        bbox = draw.textbbox((0, 0), ch, font=font)
-        ch_w = bbox[2] - bbox[0]
-        ch_h = bbox[3] - bbox[1]
-        total_w += ch_w + (tracking if idx < len(text) - 1 else 0)
-        if ch_h > max_h:
-            max_h = ch_h
-    return (total_w, max_h)
-
-
-def _draw_tracked_text(
-    draw: ImageDraw.ImageDraw,
-    pos: tuple[float, float],
-    text: str,
+def _render_single_glyph_sprite(
+    ch: str,
     font,
-    fill: tuple[int, int, int, int],
-    tracking: int,
-) -> None:
-    x, y = pos
-    for idx, ch in enumerate(text):
-        bbox = draw.textbbox((0, 0), ch, font=font)
-        draw.text((x - bbox[0], y), ch, font=font, fill=fill)
-        x += (bbox[2] - bbox[0]) + (tracking if idx < len(text) - 1 else 0)
-
-
-def _render_text_sprite(config: WatermarkConfig) -> Image.Image:
-    """Pre-render the glowing text sprite once for fast per-frame compositing."""
-    text = (config.text or "starbound").strip()[:64] or "starbound"
-    font = _load_font(config, config.font_size)
-    tracking = max(0, min(int(config.letter_spacing), 40))
-
+    text_rgb: tuple[int, int, int],
+    glow_rgb: tuple[int, int, int],
+    glow: str,
+    ascent_top: int,
+    line_height: int,
+) -> tuple[Image.Image, int]:
+    """Pre-render a single letter with optional glow. Returns (sprite, advance_width)."""
     temp = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
     tdraw = ImageDraw.Draw(temp)
-    text_w, text_h = _measure_tracked_text(tdraw, text, font, tracking)
+    bbox = tdraw.textbbox((0, 0), ch, font=font)
+    ch_w = max(1, bbox[2] - bbox[0])
+    advance = max(ch_w, int(round(tdraw.textlength(ch, font=font))))
 
-    # Extra padding so Gaussian glow is never clipped
-    pad = 64
-    sprite_w = max(1, text_w + pad * 2)
-    sprite_h = max(1, text_h + pad * 2)
-
-    # Vertically anchor text using full string ascent/descent
-    full_bbox = tdraw.textbbox((0, 0), text, font=font)
-    draw_x = pad
-    draw_y = pad - full_bbox[1]
+    pad = 44 if glow != "none" else 12
+    sprite_w = ch_w + pad * 2
+    sprite_h = line_height + pad * 2
+    draw_x = pad - bbox[0]
+    draw_y = pad - ascent_top
 
     sprite = Image.new("RGBA", (sprite_w, sprite_h), (0, 0, 0, 0))
+    if ch.strip():
+        if glow in ("soft", "strong"):
+            glow_layer = Image.new("RGBA", (sprite_w, sprite_h), (0, 0, 0, 0))
+            gdraw = ImageDraw.Draw(glow_layer)
+            alpha = 200 if glow == "soft" else 255
+            gdraw.text((draw_x, draw_y), ch, font=font, fill=(*glow_rgb, alpha))
+            blur_outer = 16 if glow == "soft" else 24
+            blur_inner = 6 if glow == "soft" else 10
+            outer = glow_layer.filter(ImageFilter.GaussianBlur(radius=blur_outer))
+            inner = glow_layer.filter(ImageFilter.GaussianBlur(radius=blur_inner))
+            sprite = Image.alpha_composite(sprite, outer)
+            if glow == "strong":
+                sprite = Image.alpha_composite(sprite, outer)
+            sprite = Image.alpha_composite(sprite, inner)
+
+        crisp = Image.new("RGBA", (sprite_w, sprite_h), (0, 0, 0, 0))
+        cdraw = ImageDraw.Draw(crisp)
+        cdraw.text((draw_x, draw_y), ch, font=font, fill=(*text_rgb, 255))
+        sprite = Image.alpha_composite(sprite, crisp)
+
+    return sprite, advance
+
+
+def _build_glyphs(config: WatermarkConfig) -> list[_GlyphSpec]:
+    text = (config.text or "starbound").strip()[:48] or "starbound"
+    tracking = max(0, min(int(config.letter_spacing), 40))
+    font = _load_font(config, config.font_size)
+
+    # Auto-shrink font size if word is too wide for canvas
+    temp = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(temp)
+    full_bbox = tdraw.textbbox((0, 0), text, font=font)
+    est_width = tdraw.textlength(text, font=font) + tracking * max(0, len(text) - 1)
+    max_text_w = WIDTH - 140
+    if est_width > max_text_w and est_width > 0:
+        scaled_size = max(20, int(config.font_size * (max_text_w / est_width)))
+        font = _load_font(config, scaled_size)
+        full_bbox = tdraw.textbbox((0, 0), text, font=font)
+
+    ascent_top = full_bbox[1]
+    line_height = max(1, full_bbox[3] - full_bbox[1])
     text_rgb = _parse_hex_rgb(config.text_color, (255, 255, 255))
     glow_rgb = _parse_hex_rgb(config.glow_color, (255, 255, 255))
 
-    if config.glow in ("soft", "strong"):
-        glow_layer = Image.new("RGBA", (sprite_w, sprite_h), (0, 0, 0, 0))
-        gdraw = ImageDraw.Draw(glow_layer)
-        alpha = 200 if config.glow == "soft" else 255
-        _draw_tracked_text(gdraw, (draw_x, draw_y), text, font, (*glow_rgb, alpha), tracking)
-        blur_outer = 18 if config.glow == "soft" else 28
-        blur_inner = 7 if config.glow == "soft" else 12
-        outer = glow_layer.filter(ImageFilter.GaussianBlur(radius=blur_outer))
-        inner = glow_layer.filter(ImageFilter.GaussianBlur(radius=blur_inner))
-        sprite = Image.alpha_composite(sprite, outer)
-        if config.glow == "strong":
-            sprite = Image.alpha_composite(sprite, outer)
-        sprite = Image.alpha_composite(sprite, inner)
+    rendered: list[tuple[str, Image.Image, int]] = []
+    total_w = 0
+    for idx, ch in enumerate(text):
+        sprite, advance = _render_single_glyph_sprite(
+            ch, font, text_rgb, glow_rgb, config.glow, ascent_top, line_height
+        )
+        rendered.append((ch, sprite, advance))
+        total_w += advance + (tracking if idx < len(text) - 1 else 0)
 
-    crisp = Image.new("RGBA", (sprite_w, sprite_h), (0, 0, 0, 0))
-    cdraw = ImageDraw.Draw(crisp)
-    _draw_tracked_text(cdraw, (draw_x, draw_y), text, font, (*text_rgb, 255), tracking)
-    sprite = Image.alpha_composite(sprite, crisp)
-    return sprite
+    cursor_x = (WIDTH - total_w) / 2.0
+    center_y = HEIGHT / 2.0
+    glyphs: list[_GlyphSpec] = []
+    n = len(rendered)
+    for idx, (ch, sprite, advance) in enumerate(rendered):
+        rest_x = cursor_x + advance / 2.0
+        glyphs.append(
+            _GlyphSpec(
+                char=ch,
+                sprite=sprite,
+                rest_x=rest_x,
+                rest_y=center_y,
+                index=idx,
+                total=n,
+            )
+        )
+        cursor_x += advance + tracking
+    return glyphs
 
 
-def _compute_transform(motion: str, t: float) -> tuple[float, float, float, float]:
-    """Return (dx, dy, scale, alpha) for normalized progress t in [0, 1]."""
-    angle = t * 2.0 * math.pi
+def _pseudo_rand(seed: float) -> float:
+    """Deterministic value in [-1, 1] for reproducible scatter/jitter."""
+    val = math.sin(seed * 127.1 + 311.7) * 43758.5453
+    return (val - math.floor(val)) * 2.0 - 1.0
+
+
+def _ease_out_wobble(p: float) -> float:
+    """Ease-out curve with a small follow-through wobble in [0, 1] -> ~[0, 1]."""
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    eased = 1.0 - (1.0 - p) ** 3
+    wobble = math.sin(p * math.pi * 2.5) * math.exp(-p * 5.2) * 0.14
+    return eased + wobble
+
+
+def _letter_offset_start(
+    motion: str,
+    idx: int,
+    total: int,
+) -> tuple[float, float, float, float, float, float]:
+    """Return (ox, oy, oz, rot_z_deg, rot_y_deg, start_scale) for a letter."""
+    norm = (idx - (total - 1) / 2.0) / max(1.0, (total - 1) / 2.0)  # [-1, 1]
+    sign = -1.0 if idx % 2 == 0 else 1.0
+
     if motion == "arc":
-        # Smooth horizontal sweep along a gentle vertical arc with soft fade
-        dx = math.sin(angle) * 140.0
-        dy = -math.sin(t * math.pi) * 48.0 + 18.0
-        scale = 0.96 + 0.08 * math.sin(t * math.pi)
-        fade = min(1.0, t / 0.12) * min(1.0, (1.0 - t) / 0.12)
-        return dx, dy, scale, fade
-    if motion == "float":
-        dx = math.sin(angle) * 28.0
-        dy = math.cos(angle) * 22.0
-        return dx, dy, 1.0, 1.0
-    if motion == "fade":
-        fade = math.sin(t * math.pi) ** 0.7
-        return 0.0, 0.0, 0.98 + 0.04 * math.sin(t * math.pi), fade
-    if motion == "pulse":
-        scale = 0.92 + 0.16 * (0.5 - 0.5 * math.cos(angle))
-        return 0.0, 0.0, scale, 1.0
-    if motion == "slide":
-        # Ease-in from left, hold center, ease-out right
-        if t < 0.25:
-            p = t / 0.25
-            ease = 1.0 - (1.0 - p) ** 3
-            return -280.0 * (1.0 - ease), 0.0, 1.0, p
-        if t > 0.75:
-            p = (t - 0.75) / 0.25
-            ease = p ** 3
-            return 280.0 * ease, 0.0, 1.0, 1.0 - p
-        return 0.0, 0.0, 1.0, 1.0
-    if motion == "bounce":
-        dy = -abs(math.sin(angle * 1.5)) * 45.0 + 15.0
-        return 0.0, dy, 1.0, 1.0
+        # Arc from far back in depth, spinning in (spread-out rotation), starting enlarged
+        return (norm * 140.0, -145.0 - abs(norm) * 55.0, 520.0, norm * 165.0, 0.0, 1.55)
     if motion == "wave":
-        dx = math.sin(angle) * 55.0
-        dy = math.sin(angle * 2.0) * 20.0
-        return dx, dy, 1.0, 1.0
-    return 0.0, 0.0, 1.0, 1.0
+        # Rise from below on a wavy offset, left to right, alternating tilt, growing from small
+        return (0.0, 140.0 + math.sin(idx * 0.85) * 48.0, 0.0, sign * 28.0, 0.0, 0.35)
+    if motion == "depth":
+        # Push forward from deep in z, slight sideways spread and tilt
+        return (norm * 75.0, _pseudo_rand(idx + 3) * 20.0, 950.0, norm * 18.0, 0.0, 1.0)
+    if motion == "spiral":
+        # Rotate ~160 deg while spiraling in from a scattered spot at depth
+        angle = idx * 1.1 + _pseudo_rand(idx + 11) * 0.6
+        radius = 155.0 + abs(_pseudo_rand(idx + 5)) * 65.0
+        return (
+            math.cos(angle) * radius,
+            math.sin(angle) * radius * 0.85,
+            480.0,
+            160.0 * sign,
+            0.0,
+            0.7,
+        )
+    if motion == "bounce_scale":
+        # Drop from below at tiny scale, overshoot, and pop down into place
+        return (0.0, 130.0, 0.0, 0.0, 0.0, 0.12)
+    if motion == "flip":
+        # Flip around the y-axis (~155 deg) in alternating directions
+        return (0.0, 0.0, 120.0, 0.0, sign * 155.0, 0.88)
+    if motion == "jitter":
+        # Start scattered, then settle with fast, high-frequency jitter
+        return (_pseudo_rand(idx * 3.1) * 140.0, _pseudo_rand(idx * 5.7) * 110.0, 0.0, _pseudo_rand(idx * 2.3) * 35.0, 0.0, 1.0)
+    if motion == "split_slide":
+        # Slide in from opposite sides (odd/even letters on opposite sides)
+        return (sign * 260.0, 0.0, 0.0, sign * 10.0, 0.0, 1.0)
+    if motion == "twist":
+        # Slide vertically from alternating up/down offsets while rotating around y (~175 deg)
+        return (0.0, sign * 150.0, 80.0, 0.0, sign * 175.0, 0.9)
+    if motion == "zoom":
+        # Start very large (280%) and far back, then zoom into place
+        return (norm * 45.0, 0.0, 880.0, 0.0, 0.0, 2.8)
+    if motion == "drop":
+        # Fall from above on an orbit-shaped path, with rotation
+        orbit_x = math.sin(norm * math.pi * 0.7) * 130.0
+        return (orbit_x, -210.0 - abs(norm) * 40.0, 140.0, norm * 75.0, 0.0, 1.15)
+    if motion == "fan":
+        # Fan out horizontally from a spread arrangement, rotating in
+        return (norm * 240.0, abs(norm) * 35.0, 0.0, norm * 42.0, 0.0, 0.92)
+    if motion == "staggered_rise":
+        # Rise from three different vertical heights (repeating every 3 letters)
+        heights = (105.0, 185.0, 265.0)
+        return (0.0, heights[idx % 3], 0.0, 0.0, 0.0, 0.9)
+    if motion == "fold":
+        # Rotate forward from the sides like shutters around the y-axis (~135 deg)
+        side = -1.0 if idx < total / 2.0 else 1.0
+        return (side * 30.0, 0.0, 60.0, 0.0, side * 135.0, 1.0)
+    if motion == "scatter_gather":
+        # Pulled in from scattered positions toward center, starting oversized
+        return (
+            _pseudo_rand(idx * 7.3) * 240.0,
+            _pseudo_rand(idx * 4.1) * 165.0,
+            180.0,
+            _pseudo_rand(idx * 9.7) * 65.0,
+            0.0,
+            1.75,
+        )
+    # Fallback: Swing motion (pendulum-like rotation from above)
+    return (norm * 35.0, -175.0, 0.0, sign * 48.0, 0.0, 1.0)
+
+
+def _compute_glyph_state(
+    motion: str,
+    idx: int,
+    total: int,
+    t_sec: float,
+    duration: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Return (dx, dy, scale_x, scale_y, rot_z_deg, alpha) for a letter at time t_sec."""
+    stagger = min(0.085, (duration * 0.32) / max(1, total))
+    entry_dur = min(0.85, max(0.45, duration * 0.34))
+    delay = idx * stagger
+    raw_p = (t_sec - delay) / max(0.001, entry_dur)
+    p = max(0.0, min(1.0, raw_p))
+    rem = 1.0 - _ease_out_wobble(p)
+
+    ox, oy, oz, rot_z0, rot_y0, s0 = _letter_offset_start(motion, idx, total)
+
+    dx = ox * rem
+    dy = oy * rem
+    dz = oz * rem
+    rot_z = rot_z0 * rem
+    rot_y = rot_y0 * rem
+
+    if motion == "bounce_scale":
+        # Pronounced overshoot pop into place
+        if p < 1.0:
+            pop = 1.0 - (1.0 - p) ** 3 + math.sin(p * math.pi * 2.0) * math.exp(-p * 3.8) * 0.32
+        else:
+            pop = 1.0
+        base_scale = s0 + (1.0 - s0) * pop
+    else:
+        base_scale = s0 + (1.0 - s0) * (1.0 - rem)
+
+    if motion == "jitter" and p < 1.0:
+        jitter_amp = (1.0 - p) ** 1.5
+        dx += math.sin(t_sec * 62.0 + idx * 4.3) * 26.0 * jitter_amp
+        dy += math.cos(t_sec * 57.0 + idx * 3.7) * 20.0 * jitter_amp
+        rot_z += math.sin(t_sec * 71.0 + idx * 2.1) * 14.0 * jitter_amp
+
+    if motion == "drop" and p < 1.0:
+        # Orbit-shaped curve during descent
+        dx += math.sin(p * math.pi) * (1.0 if idx % 2 == 0 else -1.0) * 42.0
+
+    # Gentle continuous sine drift after landing (and subtle swaying on swing)
+    drift_phase = t_sec * 2.6 + idx * 0.65
+    drift_weight = min(1.0, max(0.0, p))
+    dx += math.sin(drift_phase) * 3.5 * drift_weight
+    dy += math.cos(drift_phase * 0.9) * 4.5 * drift_weight
+    if motion == "swing" or motion not in MOTION_PRESETS:
+        rot_z += math.sin(t_sec * 3.4 + idx * 0.5) * 9.0 * drift_weight
+    else:
+        rot_z += math.sin(drift_phase * 0.7) * 2.2 * drift_weight
+
+    # Perspective z-depth factor
+    persp = FOV / max(140.0, FOV + dz)
+    scale_y = max(0.05, base_scale * persp)
+    # Pseudo-3D Y-axis rotation foreshortening
+    y_cos = abs(math.cos(math.radians(rot_y)))
+    scale_x = max(0.04, scale_y * max(0.06, y_cos))
+
+    alpha = min(1.0, max(0.0, raw_p / 0.25)) if raw_p < 0.25 else 1.0
+    if motion == "zoom":
+        alpha = min(1.0, max(0.0, raw_p / 0.35))
+    return dx, dy, scale_x, scale_y, rot_z, alpha
 
 
 def render_watermark_video(config: WatermarkConfig) -> tuple[bytes, str]:
     """Render an animated watermark clip and return (file_bytes, filename)."""
-    bg_label, fmt, bg_rgba = BG_MODES.get(config.bg_mode, BG_MODES["mp4_black"])
+    _, fmt, bg_rgba = BG_MODES.get(config.bg_mode, BG_MODES["mp4_black"])
     duration = max(2, min(int(config.length), 5))
     total_frames = duration * FPS
-    sprite = _render_text_sprite(config)
-
-    # Fit sprite cleanly if text is very wide
-    max_w = WIDTH - 120
-    if sprite.width > max_w:
-        ratio = max_w / sprite.width
-        sprite = sprite.resize(
-            (max(1, int(sprite.width * ratio)), max(1, int(sprite.height * ratio))),
-            Image.Resampling.LANCZOS,
-        )
+    glyphs = _build_glyphs(config)
+    motion = config.motion if config.motion in MOTION_PRESETS else "swing"
 
     frames_rgba: list[Image.Image] = []
     for i in range(total_frames):
-        t = i / max(1, total_frames - 1)
-        dx, dy, scale, alpha = _compute_transform(config.motion, t)
-
-        frame_sprite = sprite
-        if abs(scale - 1.0) > 0.005:
-            sw = max(1, int(sprite.width * scale))
-            sh = max(1, int(sprite.height * scale))
-            frame_sprite = sprite.resize((sw, sh), Image.Resampling.LANCZOS)
-
-        if alpha < 0.995:
-            frame_sprite = frame_sprite.copy()
-            a = frame_sprite.getchannel("A").point(lambda v: int(v * max(0.0, min(1.0, alpha))))
-            frame_sprite.putalpha(a)
-
+        t_sec = i / FPS
         canvas = Image.new("RGBA", (WIDTH, HEIGHT), bg_rgba)
-        paste_x = int((WIDTH - frame_sprite.width) / 2 + dx)
-        paste_y = int((HEIGHT - frame_sprite.height) / 2 + dy)
-        canvas.alpha_composite(frame_sprite, (paste_x, paste_y))
+
+        for g in glyphs:
+            if not g.char.strip():
+                continue
+            dx, dy, scale_x, scale_y, rot_z, alpha = _compute_glyph_state(
+                motion, g.index, g.total, t_sec, float(duration)
+            )
+            if alpha <= 0.01:
+                continue
+
+            spr = g.sprite
+            sw = max(1, int(round(spr.width * scale_x)))
+            sh = max(1, int(round(spr.height * scale_y)))
+            if sw != spr.width or sh != spr.height:
+                spr = spr.resize((sw, sh), Image.Resampling.BILINEAR)
+
+            if abs(rot_z) > 0.25:
+                spr = spr.rotate(-rot_z, resample=Image.Resampling.BICUBIC, expand=True)
+
+            if alpha < 0.99:
+                spr = spr.copy()
+                a = spr.getchannel("A").point(lambda v: int(v * alpha))
+                spr.putalpha(a)
+
+            paste_x = int(round(g.rest_x + dx - spr.width / 2.0))
+            paste_y = int(round(g.rest_y + dy - spr.height / 2.0))
+            if paste_x >= WIDTH or paste_y >= HEIGHT or paste_x + spr.width <= 0 or paste_y + spr.height <= 0:
+                continue
+            canvas.alpha_composite(spr, (paste_x, paste_y))
+
         frames_rgba.append(canvas)
 
     safe_slug = "".join(c for c in config.text.lower() if c.isalnum() or c in "-_")[:24] or "watermark"
 
     if fmt == "gif":
         out = io.BytesIO()
-        gif_frames = [f.convert("RGB") for f in frames_rgba[::2]]  # 15 fps for compact GIF
+        gif_frames = [f.convert("RGB") for f in frames_rgba[::2]]
         gif_frames[0].save(
             out,
             format="GIF",
@@ -327,7 +498,7 @@ def render_watermark_video(config: WatermarkConfig) -> tuple[bytes, str]:
             loop=0,
             optimize=True,
         )
-        return out.getvalue(), f"{safe_slug}-{config.motion}.gif"
+        return out.getvalue(), f"{safe_slug}-{motion}.gif"
 
     ffmpeg = _get_ffmpeg_exe()
     if not ffmpeg:
@@ -375,11 +546,11 @@ def render_watermark_video(config: WatermarkConfig) -> tuple[bytes, str]:
         if proc.returncode != 0 or not os.path.exists(out_path):
             raise RuntimeError(f"ffmpeg render failed: {(proc.stderr or '')[-250:]}")
 
-        return Path(out_path).read_bytes(), f"{safe_slug}-{config.motion}.{fmt}"
+        return Path(out_path).read_bytes(), f"{safe_slug}-{motion}.{fmt}"
 
 
 class WatermarkTextModal(ui.Modal, title="edit watermark text & style"):
-    wm_text = ui.TextInput(label="watermark text", max_length=64)
+    wm_text = ui.TextInput(label="watermark text", max_length=48)
     text_color = ui.TextInput(label="text color (hex)", max_length=7)
     glow_color = ui.TextInput(label="glow color (hex)", max_length=7)
     font_size = ui.TextInput(label="font size (24-160)", max_length=3)
@@ -442,7 +613,7 @@ class WatermarkEditorView(ui.LayoutView):
             summary += f"\n\n-# {status_note}"
 
         motion_select = ui.Select(
-            placeholder="choose motion style…",
+            placeholder="choose motion style (16 presets)…",
             options=[
                 discord.SelectOption(label=label, value=key, default=(key == config.motion))
                 for key, label in MOTION_PRESETS.items()
@@ -599,7 +770,7 @@ def register_watermark_commands(client: discord.Client) -> None:
             custom_font_bytes = await font.read()
             custom_font_name = font.filename
             cfg = WatermarkConfig(
-                text=text.strip()[:64] or "starbound",
+                text=text.strip()[:48] or "starbound",
                 custom_font_bytes=custom_font_bytes,
                 custom_font_name=custom_font_name,
             )
@@ -609,7 +780,7 @@ def register_watermark_commands(client: discord.Client) -> None:
             )
             return
 
-        cfg = WatermarkConfig(text=text.strip()[:64] or "starbound")
+        cfg = WatermarkConfig(text=text.strip()[:48] or "starbound")
         await interaction.response.send_message(
             view=WatermarkEditorView(cfg, owner_id=interaction.user.id),
             ephemeral=True,

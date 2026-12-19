@@ -11,6 +11,37 @@ import watermark_maker  # noqa: E402
 
 
 class WatermarkMakerTests(unittest.TestCase):
+    def test_all_16_motion_styles_compute_states(self):
+        expected = {
+            "arc",
+            "wave",
+            "depth",
+            "spiral",
+            "bounce_scale",
+            "flip",
+            "jitter",
+            "swing",
+            "split_slide",
+            "twist",
+            "zoom",
+            "drop",
+            "fan",
+            "staggered_rise",
+            "fold",
+            "scatter_gather",
+        }
+        self.assertEqual(set(watermark_maker.MOTION_PRESETS.keys()), expected)
+
+        for motion in expected:
+            for t_sec in (0.0, 0.25, 0.6, 2.0):
+                dx, dy, sx, sy, rz, alpha = watermark_maker._compute_glyph_state(
+                    motion, idx=2, total=9, t_sec=t_sec, duration=3.0
+                )
+                self.assertGreater(sx, 0.0)
+                self.assertGreater(sy, 0.0)
+                self.assertGreaterEqual(alpha, 0.0)
+                self.assertLessEqual(alpha, 1.0)
+
     def test_render_mp4_and_gif(self):
         cfg_mp4 = watermark_maker.WatermarkConfig(
             text="starbound",
@@ -25,7 +56,7 @@ class WatermarkMakerTests(unittest.TestCase):
 
         cfg_gif = watermark_maker.WatermarkConfig(
             text="starbound",
-            motion="pulse",
+            motion="flip",
             length=2,
             glow="none",
             bg_mode="gif_dark",
