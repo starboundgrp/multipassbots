@@ -290,6 +290,7 @@ def sanitize_text(text: str) -> str:
 # Community features and resource tools share one Discord connection and token.
 import community
 from font_finder import handle_findfont_message
+from how2 import register_how2_commands
 from playlist_maker import register_playlist_commands, register_playlist_views
 from utility_commands import register_utility_commands
 from watermark_maker import register_watermark_commands
@@ -972,6 +973,21 @@ def search_resources(query: str, resource_type: str | None):
             if results:
                 return results
     return [] if any_provider_succeeded else None
+
+
+register_how2_commands(
+    client,
+    (
+        search_with_exa,
+        search_with_firecrawl,
+        search_with_serper,
+        search_with_tavily,
+        search_with_serpapi,
+        search_with_google,
+    ),
+    star_points_path=STAR_POINTS_PATH,
+    timezone=STARFIND_TIMEZONE,
+)
 
 
 class PaginationView(ui.View):

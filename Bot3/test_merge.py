@@ -48,7 +48,7 @@ class MergeTests(unittest.TestCase):
                 expected.discard('freeservice')  # Replaced by /commission.
                 expected.discard('how2')
                 self.assertTrue(expected.issubset(names), expected - set(names))
-                self.assertNotIn('how2', names)
+                self.assertIn('how2', names)
                 self.assertIn('commission', names)
                 self.assertNotIn('freeservice', names)
                 self.assertTrue({'starfind', 'fontfind', 'audiomatch', 'upscale', 'upscale_access'}.issubset(names))
