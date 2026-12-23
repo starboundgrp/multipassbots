@@ -977,14 +977,6 @@ def search_resources(query: str, resource_type: str | None):
 
 register_how2_commands(
     client,
-    (
-        search_with_exa,
-        search_with_firecrawl,
-        search_with_serper,
-        search_with_tavily,
-        search_with_serpapi,
-        search_with_google,
-    ),
     star_points_path=STAR_POINTS_PATH,
     timezone=STARFIND_TIMEZONE,
 )

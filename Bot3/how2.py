@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 import logging
 import math
+import os
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 from urllib.parse import quote_plus, urlparse
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands, ui
+import requests
 
 from search_usage_store import get_daily_search_count, record_search
 from star_points_store import refund_points, reserve_points
@@ -72,14 +74,115 @@ def _site_clause(domains: tuple[str, ...]) -> str:
     return "(" + " OR ".join(f"site:{d}" for d in domains) + ")"
 
 
+def _read_env_key(*names: str) -> str:
+    for name in names:
+        val = (os.getenv(name) or "").strip().strip('"').strip("'")
+        if val:
+            return val.split(",")[0].strip()
+    env_path = Path(__file__).resolve().parent / ".env"
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            if k.strip() in names:
+                cleaned = v.strip().strip('"').strip("'")
+                if cleaned:
+                    return cleaned.split(",")[0].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _search_serper_raw(query: str, _resource_type: Optional[str] = None) -> Optional[list]:
+    key = _read_env_key("SERPER_API_KEY", "SERPER_API_KEYS")
+    if not key:
+        return None
+    try:
+        resp = requests.post(
+            "https://google.serper.dev/search",
+            headers={"X-API-KEY": key, "Content-Type": "application/json"},
+            json={"q": query, "num": 10},
+            timeout=12,
+        )
+        if resp.status_code != 200:
+            return None
+        return [
+            {
+                "title": item.get("title", ""),
+                "snippet": item.get("snippet", ""),
+                "link": item.get("link", ""),
+            }
+            for item in (resp.json().get("organic") or [])
+        ]
+    except Exception:
+        return None
+
+
+def _search_tavily_raw(query: str, _resource_type: Optional[str] = None) -> Optional[list]:
+    key = _read_env_key("TAVILY_API_KEY", "TAVILY_API_KEYS")
+    if not key:
+        return None
+    try:
+        resp = requests.post(
+            "https://api.tavily.com/search",
+            headers={"Content-Type": "application/json"},
+            json={"api_key": key, "query": query, "max_results": 10},
+            timeout=12,
+        )
+        if resp.status_code != 200:
+            return None
+        return [
+            {
+                "title": item.get("title", ""),
+                "snippet": item.get("content", ""),
+                "link": item.get("url", ""),
+            }
+            for item in (resp.json().get("results") or [])
+        ]
+    except Exception:
+        return None
+
+
+def _search_exa_raw(query: str, _resource_type: Optional[str] = None) -> Optional[list]:
+    key = _read_env_key("EXA_API_KEY", "EXA_API_KEYS")
+    if not key:
+        return None
+    try:
+        domains = ["tiktok.com"] if "tiktok.com" in query else ["youtube.com", "youtu.be"]
+        clean_q = query.replace("site:tiktok.com", "").replace("(site:youtube.com OR site:youtu.be)", "").strip()
+        resp = requests.post(
+            "https://api.exa.ai/search",
+            headers={"x-api-key": key, "Content-Type": "application/json"},
+            json={"query": clean_q, "numResults": 10, "includeDomains": domains},
+            timeout=12,
+        )
+        if resp.status_code != 200:
+            return None
+        return [
+            {
+                "title": item.get("title", ""),
+                "snippet": item.get("text", ""),
+                "link": item.get("url", ""),
+            }
+            for item in (resp.json().get("results") or [])
+        ]
+    except Exception:
+        return None
+
+
+DEFAULT_TUTORIAL_HANDLERS = (_search_serper_raw, _search_tavily_raw, _search_exa_raw)
+
+
 def search_tutorials(
     query: str,
     app_name: Optional[str],
-    provider_handlers: Iterable[Callable[[str, Optional[str]], Optional[list]]],
+    provider_handlers: Optional[Iterable[Callable[[str, Optional[str]], Optional[list]]]] = None,
 ) -> list[dict]:
     """Search TikTok and YouTube for tutorials and interleave results from both."""
     base_query = _build_tutorial_query(query, app_name)
-    handlers = list(provider_handlers)
+    handlers = list(provider_handlers) if provider_handlers is not None else list(DEFAULT_TUTORIAL_HANDLERS)
     buckets: dict[str, list[dict]] = {"tiktok": [], "youtube": []}
     seen_links: set[str] = set()
 
@@ -292,13 +395,13 @@ async def authorize_how2_search(
 
 def register_how2_commands(
     client: discord.Client,
-    provider_handlers: Iterable[Callable[[str, Optional[str]], Optional[list]]],
+    provider_handlers: Optional[Iterable[Callable[[str, Optional[str]], Optional[list]]]] = None,
     star_points_path: Optional[Path] = None,
     usage_path: Path = DEFAULT_HOW2_USAGE_PATH,
     timezone: Optional[ZoneInfo] = None,
 ) -> None:
     """Register /how2 on Bot3's command tree."""
-    handlers = tuple(provider_handlers)
+    handlers = tuple(provider_handlers) if provider_handlers is not None else DEFAULT_TUTORIAL_HANDLERS
     resolved_points_path = Path(star_points_path) if star_points_path else (Path(__file__).resolve().parents[1] / "star_points.json")
     resolved_tz = timezone or ZoneInfo("America/New_York")
 
